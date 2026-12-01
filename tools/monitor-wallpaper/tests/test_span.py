@@ -36,6 +36,62 @@ class SpanTests(unittest.TestCase):
                     self.assertEqual(crop.size, (2, 2))
                     self.assertEqual(crop.getpixel((0, 0)), expected)
 
+    def test_unchanged_source_and_geometry_reuse_existing_crop_set(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.png"
+            Image.new("RGB", (8, 4), "red").save(source)
+            monitors = [Monitor(0, "DISPLAY#A", Rect(0, 0, 4, 4), "")]
+            first = write_crops(source, monitors, root / "crops")
+            target = Path(first["DISPLAY#A"])
+            before = target.stat().st_mtime_ns
+            second = write_crops(source, monitors, root / "crops")
+            self.assertEqual(first, second)
+            self.assertEqual(target.stat().st_mtime_ns, before)
+            self.assertEqual(len(list((root / "crops").iterdir())), 1)
+
+    def test_source_bytes_or_monitor_geometry_change_cache_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.png"
+            Image.new("RGB", (8, 4), "red").save(source)
+            original = [Monitor(0, "DISPLAY#A", Rect(0, 0, 4, 4), "")]
+            first = write_crops(source, original, root / "crops")
+            Image.new("RGB", (8, 4), "blue").save(source)
+            second = write_crops(source, original, root / "crops")
+            moved = [Monitor(0, "DISPLAY#A", Rect(1, 0, 5, 4), "")]
+            third = write_crops(source, moved, root / "crops")
+            self.assertEqual(len({first["DISPLAY#A"], second["DISPLAY#A"], third["DISPLAY#A"]}), 3)
+            self.assertTrue(all(Path(p).exists() for p in (
+                first["DISPLAY#A"], second["DISPLAY#A"], third["DISPLAY#A"]
+            )))
+
+    def test_missing_or_corrupt_cached_crop_is_regenerated(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.png"
+            Image.new("RGB", (4, 4), "green").save(source)
+            monitors = [
+                Monitor(0, "DISPLAY#A", Rect(0, 0, 2, 4), ""),
+                Monitor(1, "DISPLAY#B", Rect(2, 0, 4, 4), ""),
+            ]
+            first = write_crops(source, monitors, root / "crops")
+            preserved = Path(first["DISPLAY#A"])
+            before = preserved.stat().st_mtime_ns
+            corrupt = Path(first["DISPLAY#B"])
+            corrupt.write_bytes(b"not a PNG")
+            second = write_crops(source, monitors, root / "crops")
+            self.assertEqual(first, second)
+            self.assertEqual(preserved.stat().st_mtime_ns, before)
+            with Image.open(corrupt) as png:
+                png.load()
+                self.assertEqual(png.format, "PNG")
+                self.assertEqual(png.size, (2, 4))
+            corrupt.unlink()
+            third = write_crops(source, monitors, root / "crops")
+            self.assertEqual(first, third)
+            self.assertTrue(corrupt.exists())
+
     def test_rejects_empty_or_degenerate_monitors(self) -> None:
         for rectangles in ([], [Rect(0, 0, 0, 100)]):
             with self.subTest(rectangles=rectangles), self.assertRaises(ValueError):
