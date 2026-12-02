@@ -1,4 +1,5 @@
 import hashlib
+from http.client import IncompleteRead
 import io
 from pathlib import Path
 import sys
@@ -66,3 +67,25 @@ class ReleaseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InterruptedResponseTests(unittest.TestCase):
+    def test_incomplete_release_index_reports_a_friendly_error(self):
+        with patch.object(updater, "request", side_effect=IncompleteRead(b"[")):
+            with self.assertRaisesRegex(updater.UpdateError, "Could not read"):
+                updater.fetch_update()
+
+    def test_incomplete_asset_removes_stage_and_preserves_current_exe(self):
+        class Truncated(io.BytesIO):
+            def read(self, size=-1):
+                raise IncompleteRead(b"partial")
+
+        candidate = updater.choose_update([release()])
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / updater.EXE
+            target.write_bytes(b"current")
+            with patch.object(updater, "request", return_value=Truncated()):
+                with self.assertRaisesRegex(updater.UpdateError, "interrupted"):
+                    updater.stage_update(candidate, target)
+            self.assertEqual(target.read_bytes(), b"current")
+            self.assertEqual(list(Path(tmp).iterdir()), [target])

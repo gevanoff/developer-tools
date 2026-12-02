@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from dataclasses import dataclass
@@ -12,11 +13,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 REPO = "gevanoff/developer-tools"
 TAG = "drive-folder-backup-v"
 EXE = "DriveFolderBackup.exe"
@@ -110,7 +110,7 @@ def fetch_update():
         if len(raw) > MAX_INDEX:
             raise UpdateError("GitHub's release list exceeded the size limit.")
         return choose_update(json.loads(raw))
-    except (OSError, URLError, ValueError) as exc:
+    except (OSError, HTTPException, ValueError) as exc:
         raise UpdateError("Could not read the GitHub release list.") from exc
 
 
@@ -138,6 +138,9 @@ def stage_update(release, target):
             output.flush()
             os.fsync(output.fileno())
         return stage
+    except HTTPException as exc:
+        stage.unlink(missing_ok=True)
+        raise UpdateError("GitHub interrupted the update download.") from exc
     except BaseException:
         stage.unlink(missing_ok=True)
         raise
