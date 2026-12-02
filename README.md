@@ -14,6 +14,7 @@ The repository is organized as a collection rather than around a single applicat
 | [Drive Folder Backup](tools/drive-folder-backup/) | Windows | Back up arbitrary local folders to Google Drive with an incremental, non-deleting copy and live progress. |
 | `google-drive-zip-merger` | Windows | Merge the multiple ZIP archives produced by large Google Drive folder downloads into one destination tree. |
 | [Kindle EPUB Transfer](tools/kindle-epub-transfer/) | Windows | Preserve Kindle originals, convert supported purchases to verified EPUBs, and copy results to a Drive sync folder. |
+| [Monitor Wallpaper](tools/monitor-wallpaper/) | Windows | Assign and restore per-monitor wallpapers when the display configuration changes. |
 
 ## Repository conventions
 
