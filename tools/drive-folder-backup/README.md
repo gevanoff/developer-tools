@@ -2,7 +2,13 @@
 
 Windows 11 GUI for backing up **multiple arbitrary local directories** to **Google Drive**, without moving the originals into Drive's desktop sync folder. Stores a persistent folder list and an individual remote destination for each selected directory. No Python packages or Google Cloud project are required.
 
-## Prerequisites
+## Run the portable Windows app
+
+On Windows 11 x64, double-click `DriveFolderBackup.exe`. It includes Python, Tk and rclone; there is no install or administrator step. Keep the EXE in a writable folder you control. The bundled engine uses your existing rclone configuration and the app keeps the same local settings as the source launcher. You still need to configure and authorize a Google Drive remote once.
+
+Use **Help → Check for Updates**. The app asks before downloading or changing anything, requires an immutable app release with a matching GitHub SHA-256 and byte count, and does not install while a backup or rclone setup is in progress. It replaces the executable in place, keeps the previous executable beside it (`DriveFolderBackup.exe.previous.exe`), and restarts. To roll back, close all copies, save the current file under a different name, and rename the previous executable to `DriveFolderBackup.exe`. The updater never changes backup selections, rclone configuration, or Drive files.
+
+## Run from source: prerequisites
 
 - Windows 11 with **Python 3.11+** installed (including `tkinter` and the `pyw` launcher).
 - [rclone](https://rclone.org/install/) on `PATH`, or `rclone.exe` in the same directory as `drive_backup.py`.
@@ -10,7 +16,7 @@ Windows 11 GUI for backing up **multiple arbitrary local directories** to **Goog
 
 Google authentication and credentials are entirely managed by rclone; this app does not request or store passwords or OAuth tokens. The ChatGPT Google Drive connection is **not** shared with locally running applications.
 
-## Run
+## Run from source
 
 Double-click `Launch.vbs`, or run this from PowerShell for visible error messages:
 
@@ -20,14 +26,19 @@ py -3 .\drive_backup.py
 
 Add one or more folders, select the Drive remote and destination root (default `Workstation Backups`), then use **Preview (no changes)** or **Back Up Now**. A console-free GUI requires `pyw.exe` to be available; if the silent launcher appears not to start, use the PowerShell command to see the error.
 
-Optional single-file executable, built on Windows (not required to use the tool):
+## Build and release
+
+From this directory on Windows 11 x64 with 64-bit Python (including Tk):
 
 ```powershell
-py -3 -m pip install pyinstaller
-py -3 -m PyInstaller --noconfirm --onefile --windowed --name DriveFolderBackup drive_backup.py
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install pyinstaller==6.22.3
+.\.venv\Scripts\python.exe build_portable.py --output "$env:USERPROFILE\Downloads\DriveFolderBackup"
 ```
 
-Keep `rclone.exe` on `PATH` (or next to the built `.exe`). This project does not ship an executable or a copy of rclone.
+The build downloads the pinned upstream rclone archive, verifies its SHA-256, and bundles the engine and its license. PyInstaller output is not an Authenticode signature; follow your Windows organization’s normal publisher policy when distributing. This tool does not bypass it.
+
+For an update, bump `VERSION` in `updater.py`, build and verify on Windows, then create a **draft** GitHub release tagged `drive-folder-backup-vX.Y.Z` matching that version, attach exactly one asset named `DriveFolderBackup.exe`, and publish only when the repository has immutable releases enabled. GitHub must report both the immutable flag and the asset SHA-256 in its Releases API. The installer trusts this repository’s authorized release publishers, not third-party feeds or downloaded scripts. There is no published update until an approved release goes live.
 
 ## Backup layout and semantics
 

@@ -23,6 +23,8 @@ def window_without_ui(settings_path):
     window.root_var = SimpleNamespace(get=lambda: 'New destination')
     window.worker = None
     window.close_requested = False
+    window.update_busy = False
+    window.config_process = None
     return window
 
 
