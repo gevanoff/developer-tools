@@ -67,8 +67,12 @@ def destination(remote: str, root: str, computer: str, source: str) -> str:
 
 def resolve_rclone() -> str:
     # A standalone rclone.exe can be placed beside the launcher; never download binaries silently.
-    base = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-    bundled = base / ("rclone.exe" if os.name == "nt" else "rclone")
+    if getattr(sys, "frozen", False):
+        bundled = Path(sys._MEIPASS) / "engine" / "rclone.exe"
+        if not bundled.is_file():
+            raise BackupError("The portable app is missing its built-in rclone. Download a fresh copy.")
+        return str(bundled)
+    bundled = Path(__file__).resolve().parent / ("rclone.exe" if os.name == "nt" else "rclone")
     if bundled.is_file():
         return str(bundled)
     found = shutil.which("rclone")
@@ -82,7 +86,7 @@ def discover_drive_remotes(binary: str) -> list[str]:
         result = subprocess.run(
             [binary, "listremotes", "--long"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
-            check=False, stdin=subprocess.DEVNULL,
+            check=False, stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BackupError(f"Cannot query rclone configuration: {exc}") from exc

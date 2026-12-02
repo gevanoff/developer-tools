@@ -7,6 +7,7 @@ from pathlib import Path
 import os
 import queue
 import subprocess
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -16,6 +17,8 @@ from backup_core import (
     BackupError, canonical_source, copy_command, destination, discover_drive_remotes,
     load_settings, resolve_rclone, save_settings, state_directory, validate_root,
 )
+
+import updater
 
 
 def stop_and_reap(process: subprocess.Popen) -> None:
@@ -51,8 +54,15 @@ class BackupWindow:
         self.worker: threading.Thread | None = None
         self.process: subprocess.Popen | None = None
         self.close_requested = False
+        self.config_process: subprocess.Popen | None = None
+        self.update_busy = False
 
-        window.title("Drive Folder Backup")
+        window.title(f"Drive Folder Backup {updater.VERSION}")
+        menu = tk.Menu(window)
+        help_menu = tk.Menu(menu, tearoff=False)
+        help_menu.add_command(label="Check for Updates...", command=self.check_updates)
+        menu.add_cascade(label="Help", menu=help_menu)
+        window.configure(menu=menu)
         window.geometry("780x590")
         window.minsize(580, 430)
         window.columnconfigure(0, weight=1)
@@ -172,12 +182,89 @@ class BackupWindow:
         self.update_preview()
 
     def configure(self) -> None:
+        if self.config_process is not None and self.config_process.poll() is None:
+            return
         try:
             flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-            subprocess.Popen([self.rclone, "config"], creationflags=flags)
+            self.config_process = subprocess.Popen([self.rclone, "config"], creationflags=flags)
             self.append_log("Finish the rclone configuration, then click Refresh.")
         except OSError as exc:
             messagebox.showerror("Cannot open rclone", str(exc), parent=self.window)
+
+    def check_updates(self) -> None:
+        if self.worker is not None or self.update_busy or self.config_open():
+            messagebox.showinfo("Check for Updates", "Finish the current operation before updating.",
+                                parent=self.window)
+            return
+        if not getattr(sys, "frozen", False) or os.name != "nt":
+            messagebox.showinfo("Check for Updates", "Use the portable Windows executable for in-app updates.",
+                                parent=self.window)
+            return
+        self.begin_update("Checking for updates...", updater.fetch_update, "update_checked")
+
+    def config_open(self) -> bool:
+        return self.config_process is not None and self.config_process.poll() is None
+
+    def begin_update(self, label, action, event) -> None:
+        self.update_busy = True
+        self.status_var.set(label)
+        self.set_running(True)
+        self.cancel_btn.configure(state="disabled")
+
+        def run():
+            try:
+                self.events.put((event, action()))
+            except (OSError, updater.UpdateError, ValueError) as exc:
+                self.events.put(("update_error", str(exc)))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def prepare_update(self, release: updater.Release) -> None:
+        target = Path(sys.executable).resolve()
+        if not messagebox.askyesno(
+                "Install update?",
+                f"Install Drive Folder Backup {release.version} and restart the app?"
+                "\nYour saved folders and Google Drive connection will stay as they are.",
+                parent=self.window):
+            return
+        try:
+            self.persist()
+        except OSError as exc:
+            messagebox.showerror("Settings not saved", str(exc), parent=self.window)
+            return
+
+        def stage():
+            previous = updater.sha256(target)
+            staged = updater.stage_update(release, target)
+            return staged, target, release.digest, previous, release.version
+
+        self.begin_update("Downloading update...", stage, "update_staged")
+
+    def complete_update_event(self, kind, payload) -> bool:
+        self.update_busy = False
+        self.set_running(False)
+        self.status_var.set("Ready")
+        if kind == "update_error":
+            messagebox.showerror("Update unavailable", str(payload), parent=self.window)
+        elif kind == "update_checked":
+            if payload is None:
+                messagebox.showinfo("Check for Updates", f"No newer release was found. Installed: {updater.VERSION}.",
+                                    parent=self.window)
+            else:
+                self.prepare_update(payload)
+        else:
+            try:
+                updater.start_apply(*payload)
+            except (OSError, ValueError) as exc:
+                try:
+                    payload[0].unlink(missing_ok=True)
+                except OSError:
+                    pass
+                messagebox.showerror("Could not start update", str(exc), parent=self.window)
+            else:
+                self.window.destroy()
+                return True
+        return False
 
     def update_preview(self) -> None:
         indices = self.sources.curselection()
@@ -310,6 +397,9 @@ class BackupWindow:
                 kind, payload = self.events.get_nowait()
                 if kind == "log":
                     self.append_log(str(payload))
+                elif kind.startswith("update_"):
+                    if self.complete_update_event(kind, payload):
+                        return
                 elif kind == "done":
                     self.worker = None
                     self.status_var.set(str(payload))
@@ -332,6 +422,10 @@ class BackupWindow:
         return True
 
     def close(self) -> None:
+        if self.update_busy or self.config_open():
+            messagebox.showinfo("Operation in progress", "Finish the update or close the rclone setup window first.",
+                                parent=self.window)
+            return
         if self.worker is None:
             self.close_when_idle()
         elif messagebox.askyesno("Cancel backup?", "Stop the active transfer and close?", parent=self.window):
@@ -341,6 +435,15 @@ class BackupWindow:
 
 def main() -> int:
     root = tk.Tk()
+    if sys.argv[1:] == ["--packaging-smoke"]:
+        root.withdraw()
+        try:
+            app = BackupWindow(root)
+            result = subprocess.run([app.rclone, "version"], capture_output=True, timeout=15,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return 0 if result.returncode == 0 and b"rclone v" in result.stdout else 2
+        finally:
+            root.destroy()
     try:
         BackupWindow(root)
     except BackupError as exc:
