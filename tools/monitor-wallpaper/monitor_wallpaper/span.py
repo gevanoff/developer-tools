@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -49,12 +50,20 @@ def write_crops(source: str | Path, monitors: list[Monitor], directory: Path) ->
     # Bind cache identity to source *bytes*, ordered monitor geometry and crop
     # algorithm. An unchanged watcher event must not create another crop set.
     source_digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            source_digest.update(chunk)
+    # Capture once; hashing and decoding must consume identical bytes even
+    # if another process replaces the source path. Spill large inputs to disk.
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snapshot:
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                source_digest.update(chunk)
+                snapshot.write(chunk)
+        snapshot.seek(0)
+        with Image.open(snapshot) as original:
+            image = ImageOps.exif_transpose(original)
+            image.load()
     source_hash = source_digest.hexdigest()
     identity = {
-        "version": 2,
+        "version": 3,
         "source_sha256": source_hash,
         "monitors": [
             [m.device_path.casefold(), m.rect.left, m.rect.top, m.rect.right, m.rect.bottom]
@@ -65,9 +74,7 @@ def write_crops(source: str | Path, monitors: list[Monitor], directory: Path) ->
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     destination = directory / cache_key
-    with Image.open(path) as original:
-        image = ImageOps.exif_transpose(original)
-        image.load()
+    with image:
         boxes = crop_boxes(image.size, [m.rect for m in active])
         output: dict[str, str] = {}
         for monitor in active:
@@ -106,12 +113,4 @@ def write_crops(source: str | Path, monitors: list[Monitor], directory: Path) ->
             finally:
                 temporary.unlink(missing_ok=True)
 
-        # Do not publish a cache directory under a key derived from stale
-        # source bytes if the source changed during rendering.
-        verify_digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                verify_digest.update(chunk)
-        if verify_digest.hexdigest() != source_hash:
-            raise ValueError("Source image changed while generating wallpaper crops")
         return output
