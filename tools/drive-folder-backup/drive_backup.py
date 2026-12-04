@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 import uuid
 
 from backup_core import (
@@ -18,6 +18,7 @@ from backup_core import (
     load_settings, resolve_rclone, save_settings, state_directory, validate_root,
 )
 
+import backup_schedule
 import updater
 
 
@@ -56,9 +57,15 @@ class BackupWindow:
         self.close_requested = False
         self.config_process: subprocess.Popen | None = None
         self.update_busy = False
+        self.schedule_registration = None
 
         window.title(f"Drive Folder Backup {updater.VERSION}")
         menu = tk.Menu(window)
+        if sys.platform == "win32":
+            schedule_menu = tk.Menu(menu, tearoff=False)
+            schedule_menu.add_command(label="Add Daily Backup...", command=self.add_daily_backup)
+            schedule_menu.add_command(label="Open Windows Task Scheduler...", command=self.manage_schedules)
+            menu.add_cascade(label="Schedule", menu=schedule_menu)
         help_menu = tk.Menu(menu, tearoff=False)
         help_menu.add_command(label="Check for Updates...", command=self.check_updates)
         menu.add_cascade(label="Help", menu=help_menu)
@@ -191,8 +198,88 @@ class BackupWindow:
         except OSError as exc:
             messagebox.showerror("Cannot open rclone", str(exc), parent=self.window)
 
+    def add_daily_backup(self) -> None:
+        if self.worker is not None or self.update_busy or self.config_open() or self.schedule_registration:
+            messagebox.showinfo("Daily Backup", "Finish the current operation first.", parent=self.window)
+            return
+        selected = self.sources.curselection()
+        remote = self.remote_var.get()
+        if len(selected) != 1 or remote not in self.remotes:
+            messagebox.showinfo("Daily Backup", "Select exactly one folder and a configured Drive remote.",
+                                parent=self.window)
+            return
+        time = simpledialog.askstring("Daily Backup", "Daily time on this computer (24-hour HH:MM):",
+                                     initialvalue="06:00", parent=self.window)
+        if time is None:
+            return
+        try:
+            plan = backup_schedule.prepare_schedule(self.sources.get(selected[0]), remote, self.root_var.get(),
+                                                   self.settings["computer"], time, self.rclone,
+                                                   state_directory())
+        except (BackupError, OSError) as exc:
+            messagebox.showerror("Cannot prepare daily backup", str(exc), parent=self.window)
+            return
+        start = plan.start.strftime("%H:%M")
+        if not messagebox.askyesno(
+                "Add daily backup?",
+                f"Every day at {start} local time, copy only:\n{plan.source}\n\n"
+                f"To Google Drive:\n{plan.target}\n\n"
+                f"Windows account: {plan.account.name}\nrclone configuration: {plan.config}\n\n"
+                "Windows will request this account's password, not its PIN. Enter it only in the "
+                "Windows prompt so this task can run with the app closed or after sign-out. "
+                "The app does not see or save it. Existing files on Drive are not deleted.",
+                parent=self.window):
+            return
+        try:
+            child, definition = backup_schedule.start_registration(plan, self.rclone)
+        except (BackupError, OSError) as exc:
+            messagebox.showerror("Cannot add daily backup", str(exc), parent=self.window)
+            return
+        self.schedule_registration = plan, child, definition
+        self.set_running(True)
+        self.cancel_btn.configure(state="disabled")
+        self.status_var.set("Waiting for Windows...")
+        self.window.after(250, self.finish_schedule)
+
+    def finish_schedule(self) -> None:
+        plan, child, definition = self.schedule_registration
+        exit_code = child.poll()
+        if exit_code is None:
+            self.window.after(250, self.finish_schedule)
+            return
+        self.schedule_registration = None
+        self.set_running(False)
+        self.status_var.set("Ready")
+        try:
+            definition.unlink(missing_ok=True)
+        except OSError:
+            self.append_log(f"Could not remove the temporary task definition: {definition}")
+        try:
+            if exit_code:
+                raise BackupError(
+                    f"Windows registration ended with code {exit_code}. A cancelled or refused "
+                    "password prompt does not create a verified task. Check Windows Task Scheduler "
+                    "before retrying; your account may need permission to log on as a batch job.")
+            backup_schedule.verify_registration(plan)
+        except BackupError as exc:
+            messagebox.showerror("Daily backup not verified", str(exc), parent=self.window)
+        else:
+            self.append_log(f"Daily task registered: {plan.name} | log: {plan.log}")
+            messagebox.showinfo(
+                "Daily backup registered",
+                f"{plan.name}\nEvery day at {plan.start:%H:%M} local time.\n\n"
+                "Open Windows Task Scheduler to run a test, see the last result, change the time, "
+                f"or disable the job. Verify a restore before relying on this backup.\n\nLog: {plan.log}",
+                parent=self.window)
+
+    def manage_schedules(self) -> None:
+        try:
+            backup_schedule.open_task_scheduler()
+        except (BackupError, OSError) as exc:
+            messagebox.showerror("Cannot open Task Scheduler", str(exc), parent=self.window)
+
     def check_updates(self) -> None:
-        if self.worker is not None or self.update_busy or self.config_open():
+        if self.worker is not None or self.update_busy or self.config_open() or self.schedule_registration:
             messagebox.showinfo("Check for Updates", "Finish the current operation before updating.",
                                 parent=self.window)
             return
@@ -287,7 +374,7 @@ class BackupWindow:
         self.cancel_btn.configure(state="normal" if busy else "disabled")
 
     def start(self, dry_run: bool) -> None:
-        if self.worker is not None:
+        if self.worker is not None or self.schedule_registration:
             return
         folders = list(self.sources.get(0, tk.END))
         try:
@@ -422,6 +509,10 @@ class BackupWindow:
         return True
 
     def close(self) -> None:
+        if self.schedule_registration:
+            messagebox.showinfo("Daily Backup", "Finish or cancel the Windows registration prompt first.",
+                                parent=self.window)
+            return
         if self.update_busy or self.config_open():
             messagebox.showinfo("Operation in progress", "Finish the update or close the rclone setup window first.",
                                 parent=self.window)

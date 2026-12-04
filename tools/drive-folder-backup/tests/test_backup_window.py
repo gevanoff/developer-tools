@@ -25,6 +25,7 @@ def window_without_ui(settings_path):
     window.close_requested = False
     window.update_busy = False
     window.config_process = None
+    window.schedule_registration = None
     return window
 
 
@@ -101,6 +102,39 @@ class ClosingTests(unittest.TestCase):
             window.window.destroy.assert_not_called()
             window.window.after.assert_called_once()
             self.assertFalse(window.close_requested)
+
+
+class ScheduleSelectionTests(unittest.TestCase):
+    def test_only_one_highlighted_folder_is_scheduled(self):
+        window = window_without_ui(Path("unused"))
+        window.sources = Mock()
+        window.sources.curselection.return_value = [2]
+        window.sources.get.return_value = r"C:\Work Notes"
+        window.rclone = "fixture engine"
+        window.remotes = ["google:"]
+        plan = Mock()
+        plan.start.strftime.return_value = "06:00"
+        plan.source = r"C:\Work Notes"
+        plan.target = "google:New destination/PC/Work Notes"
+        with patch("drive_backup.simpledialog.askstring", return_value="06:00"), \
+             patch("drive_backup.backup_schedule.prepare_schedule", return_value=plan) as prepare, \
+             patch("drive_backup.backup_schedule.start_registration") as register, \
+             patch("drive_backup.messagebox.askyesno", return_value=False):
+            window.add_daily_backup()
+        window.sources.get.assert_called_once_with(2)
+        self.assertEqual(prepare.call_args.args[:6], (r"C:\Work Notes", "google:", "New destination",
+                                                      "PC", "06:00", "fixture engine"))
+        register.assert_not_called()
+
+    def test_multiple_highlights_do_not_prepare_a_schedule(self):
+        window = window_without_ui(Path("unused"))
+        window.sources = Mock()
+        window.sources.curselection.return_value = [0, 1]
+        window.remotes = ["google:"]
+        with patch("drive_backup.simpledialog.askstring") as ask, patch("drive_backup.messagebox.showinfo"):
+            window.add_daily_backup()
+        ask.assert_not_called()
+        window.sources.get.assert_not_called()
 
 
 class ProcessCleanupTests(unittest.TestCase):
