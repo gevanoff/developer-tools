@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backup_core import load_settings
-from drive_backup import BackupWindow, stop_and_reap
+from drive_backup import BackupWindow, set_window_icon, stop_and_reap
 
 
 def window_without_ui(settings_path):
@@ -26,6 +26,31 @@ def window_without_ui(settings_path):
     window.update_busy = False
     window.config_process = None
     return window
+
+
+class WindowIconTests(unittest.TestCase):
+    def test_windows_icon_uses_existing_absolute_resource(self):
+        window = Mock()
+        with patch("drive_backup.sys.platform", "win32"):
+            set_window_icon(window)
+        window.iconbitmap.assert_called_once()
+        icon_path = Path(window.iconbitmap.call_args.kwargs["default"])
+        self.assertTrue(icon_path.is_absolute())
+        self.assertTrue(icon_path.is_file())
+
+    def test_missing_icon_does_not_interrupt_windows_launch(self):
+        from tkinter import TclError
+        window = Mock()
+        window.iconbitmap.side_effect = TclError("resource unavailable")
+        with patch("drive_backup.sys.platform", "win32"):
+            set_window_icon(window)
+        window.iconbitmap.assert_called_once()
+
+    def test_non_windows_does_not_use_iconbitmap(self):
+        window = Mock()
+        with patch("drive_backup.sys.platform", "linux"):
+            set_window_icon(window)
+        window.iconbitmap.assert_not_called()
 
 
 class ClosingTests(unittest.TestCase):
