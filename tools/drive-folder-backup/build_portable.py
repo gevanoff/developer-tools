@@ -58,9 +58,12 @@ def main():
         version_resource = work / "version.txt"
         write_version_resource(version_resource)
         subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile",
-                        "--windowed", "--name", "DriveFolderBackup", "--version-file", version_resource, "--distpath", output,
+                        "--windowed", "--name", "DriveFolderBackup",
+                        "--icon", APP / "drive-folder-backup-icon.ico",
+                        "--version-file", version_resource, "--distpath", output,
                         "--workpath", work / "work", "--specpath", work,
                         "--add-binary", f"{rclone}:engine", "--add-data", f"{APP / 'rclone-LICENSE.txt'}:.",
+                        "--add-data", f"{APP / 'drive-folder-backup-icon.ico'}:.",
                         "--add-data", f"{APP / 'apply_update.ps1'}:.", APP / "drive_backup.py"],
                        cwd=APP, check=True)
         exe = output / "DriveFolderBackup.exe"

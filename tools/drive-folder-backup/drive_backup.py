@@ -433,8 +433,19 @@ class BackupWindow:
             self.cancel()
 
 
+def set_window_icon(window: tk.Tk) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        window.iconbitmap(default=str(Path(__file__).with_name("drive-folder-backup-icon.ico")))
+    except tk.TclError:
+        # An icon problem must not prevent access to backups.
+        pass
+
+
 def main() -> int:
     root = tk.Tk()
+    set_window_icon(root)
     if sys.argv[1:] == ["--packaging-smoke"]:
         root.withdraw()
         try:

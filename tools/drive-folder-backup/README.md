@@ -2,6 +2,8 @@
 
 Windows 11 GUI for backing up **multiple arbitrary local directories** to **Google Drive**, without moving the originals into Drive's desktop sync folder. Stores a persistent folder list and an individual remote destination for each selected directory. No Python packages or Google Cloud project are required.
 
+The approved Cloud Copy icon appears on the Windows app window and on newly built portable executables. Drive Folder Backup does not run in the system tray.
+
 ## Run the portable Windows app
 
 On Windows 11 x64, double-click `DriveFolderBackup.exe`. It includes Python, Tk and rclone; there is no install or administrator step. Keep the EXE in a writable folder you control. The bundled engine uses your existing rclone configuration and the app keeps the same local settings as the source launcher. You still need to configure and authorize a Google Drive remote once.
