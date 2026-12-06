@@ -281,7 +281,11 @@ def verify_registration(plan: DailyBackup) -> None:
         user = principal[0].findtext("t:UserId", "", ns)
         start = trigger[0].findtext("t:StartBoundary", "", ns)
         try:
-            start_ok = datetime.fromisoformat(start).replace(tzinfo=None) == plan.start
+            observed = datetime.fromisoformat(start)
+            # A returned offset must denote the same local wall-clock instant,
+            # not merely the same textual HH:MM with a different UTC instant.
+            local = observed.astimezone().replace(tzinfo=None) if observed.tzinfo else observed
+            start_ok = local == plan.start
         except ValueError:
             start_ok = False
         if (
@@ -291,7 +295,10 @@ def verify_registration(plan: DailyBackup) -> None:
             and task.findtext("./t:Settings/t:Enabled", "true", ns) in ("true", "1")
             and task.findtext("./t:Settings/t:MultipleInstancesPolicy", "IgnoreNew", ns) == "IgnoreNew"
             and trigger[0].tag == f"{{{TASK_NAMESPACE}}}CalendarTrigger"
-            and start_ok and trigger[0].findtext("t:ScheduleByDay/t:DaysInterval", "", ns) == "1"
+            and start_ok
+            and trigger[0].find("t:EndBoundary", ns) is None
+            and task.findtext("./t:Settings/t:StartWhenAvailable", "", ns) in ("true", "1")
+            and trigger[0].findtext("t:ScheduleByDay/t:DaysInterval", "", ns) == "1"
             and trigger[0].findtext("t:Enabled", "true", ns) in ("true", "1")
             and actions[0].tag == f"{{{TASK_NAMESPACE}}}Exec"
             and actions[0].findtext("t:Command", "", ns) == plan.engine
