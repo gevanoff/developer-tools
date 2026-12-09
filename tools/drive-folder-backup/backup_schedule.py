@@ -282,10 +282,11 @@ def verify_registration(plan: DailyBackup) -> None:
         start = trigger[0].findtext("t:StartBoundary", "", ns)
         try:
             observed = datetime.fromisoformat(start)
-            # A returned offset must denote the same local wall-clock instant,
-            # not merely the same textual HH:MM with a different UTC instant.
-            local = observed.astimezone().replace(tzinfo=None) if observed.tzinfo else observed
-            start_ok = local == plan.start
+            # The confirmed schedule is a recurring local wall-clock trigger,
+            # not a fixed UTC instant. An offset-qualified StartBoundary is
+            # ambiguous across daylight-saving changes: never infer recurrence
+            # semantics from one winter-time readback.
+            start_ok = observed.tzinfo is None and observed == plan.start
         except ValueError:
             start_ok = False
         if (
