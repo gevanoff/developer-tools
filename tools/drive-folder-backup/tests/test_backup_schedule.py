@@ -174,6 +174,11 @@ class RegistrationTests(unittest.TestCase):
             (change(plan.account.sid, "S-1-5-21-2"), False),
             (change("2026-12-05T06:00:00", "2026-12-05T09:00:00"), False),
             (change("2026-12-05T06:00:00", "2026-12-05T06:00:00+14:00"), False),
+            # Same winter wall-clock and same instant can still be fixed-offset
+            # schedules that drift after a daylight-saving transition.
+            (change("2026-12-05T06:00:00", "2026-12-05T06:00:00-08:00"), False),
+            (change("2026-12-05T06:00:00", "2026-12-05T14:00:00Z"), False),
+            (change("2026-12-05T06:00:00", "2026-12-05T06:00:00-07:00"), False),
             (change("<CalendarTrigger>", "<CalendarTrigger><EndBoundary>2026-12-06T06:00:00</EndBoundary>"), False),
             (change("<Settings>", "<Settings><StartWhenAvailable>false</StartWhenAvailable>"), False),
             (change("<Settings>", "<Settings><StartWhenAvailable>0</StartWhenAvailable>"), False),
