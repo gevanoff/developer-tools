@@ -255,6 +255,15 @@ def start_registration(plan: DailyBackup, binary: str) -> tuple[subprocess.Popen
     return child, definition
 
 
+def _zero_duration(value: str) -> bool:
+    # Windows may serialize an omitted RandomDelay as PT0M or PT0S. Accept
+    # equivalent zero durations without accepting a delay or a malformed value.
+    return re.fullmatch(
+        r"-?P(?=0|T0)(?:0+Y)?(?:0+M)?(?:0+D)?"
+        r"(?:T(?=0)(?:0+H)?(?:0+M)?(?:0+(?:\.0+)?S)?)?", value.strip(),
+    ) is not None
+
+
 def verify_registration(plan: DailyBackup) -> None:
     result = _query_task(plan.name)
     if result.returncode:
@@ -298,6 +307,8 @@ def verify_registration(plan: DailyBackup) -> None:
             and trigger[0].tag == f"{{{TASK_NAMESPACE}}}CalendarTrigger"
             and start_ok
             and trigger[0].find("t:EndBoundary", ns) is None
+            and trigger[0].find("t:Repetition", ns) is None
+            and _zero_duration(trigger[0].findtext("t:RandomDelay", "PT0M", ns))
             and task.findtext("./t:Settings/t:StartWhenAvailable", "", ns) in ("true", "1")
             and trigger[0].findtext("t:ScheduleByDay/t:DaysInterval", "", ns) == "1"
             and trigger[0].findtext("t:Enabled", "true", ns) in ("true", "1")

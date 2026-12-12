@@ -210,6 +210,35 @@ class RegistrationTests(unittest.TestCase):
                 schedule._stage_engine(source, target)
             self.assertEqual(target.read_bytes(), b"unrecognized")
 
+    def test_registration_rejects_extra_repetitions_or_random_delay(self):
+        plan = sample()
+        extra_recurrences = (
+            "<Repetition><Interval>PT1M</Interval><Duration>P1D</Duration></Repetition>",
+            "<Repetition><Interval>PT1M</Interval></Repetition>",
+            "<RandomDelay>PT12H</RandomDelay>",
+            "<RandomDelay>PT0.001S</RandomDelay>",
+            "<RandomDelay>P1D</RandomDelay>",
+            "<RandomDelay>invalid</RandomDelay>",
+        )
+        for recurrence in extra_recurrences:
+            before = "<CalendarTrigger>" if recurrence.startswith("<Repetition>") else "<ScheduleByDay>"
+            replacement = before + recurrence if recurrence.startswith("<Repetition>") else recurrence + before
+            content = plan.xml().decode("utf-16").replace(
+                before, replacement).encode("utf-16")
+            with self.subTest(recurrence=recurrence), patch.object(
+                    schedule, "_query_task", return_value=subprocess.CompletedProcess([], 0, content, b"")):
+                with self.assertRaises(BackupError):
+                    schedule.verify_registration(plan)
+
+    def test_registration_accepts_explicit_zero_random_delay(self):
+        plan = sample()
+        for zero in ("PT0M", "PT0S", "PT0H0M0S", "P0D", "P0DT0H0M0.000S"):
+            content = plan.xml().decode("utf-16").replace(
+                "<ScheduleByDay>", f"<RandomDelay>{zero}</RandomDelay><ScheduleByDay>").encode("utf-16")
+            with self.subTest(zero=zero), patch.object(
+                    schedule, "_query_task", return_value=subprocess.CompletedProcess([], 0, content, b"")):
+                schedule.verify_registration(plan)
+
 
 class ScheduledCopyTests(unittest.TestCase):
     def test_actual_scheduled_command_and_restore_use_explicit_config_and_preserve_files(self):
