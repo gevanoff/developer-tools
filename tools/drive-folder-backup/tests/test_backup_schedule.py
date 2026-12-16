@@ -93,7 +93,8 @@ class PlanningTests(unittest.TestCase):
 
     def test_prepare_rejects_source_that_contains_config_or_scheduled_logs(self):
         with tempfile.TemporaryDirectory() as work:
-            base = Path(work)
+            # On Windows TEMP can use an 8.3 alias. Match production path normalization.
+            base = Path(work).resolve()
             source = base / "project data"
             source.mkdir()
             fake_config = source / "rclone.conf"
