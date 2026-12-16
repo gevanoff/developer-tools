@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import PropertyMock, patch
+from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -141,28 +141,24 @@ class RegistrationTests(unittest.TestCase):
                   patch.object(schedule, "_stage_engine") as stage,
                   patch.object(subprocess, "Popen") as spawn,
                   self.assertRaisesRegex(BackupError, error)):
-                schedule.start_registration(sample(), "rclone")
+                schedule.export_registration(replace(sample(), registration_id="a" * 32), "rclone")
             stage.assert_not_called()
             spawn.assert_not_called()
 
-    def test_native_prompt_owns_the_password_and_is_never_forced(self):
-        plan = sample()
-        with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
+    def test_export_is_disabled_and_never_spawns_registration(self):
+        with tempfile.TemporaryDirectory(prefix="backup import with spaces ") as work, ExitStack() as stack:
+            plan = replace(sample(), log=str(Path(work) / "logs" / "test.log"), registration_id="a" * 32)
             stack.enter_context(patch.object(schedule, "_query_task",
                                             return_value=subprocess.CompletedProcess([], -2147024894)))
             stack.enter_context(patch.object(schedule, "_stage_engine"))
-            stack.enter_context(patch.object(schedule, "_windows_tool", side_effect=lambda name: name))
-            stack.enter_context(patch.object(schedule.DailyBackup, "workdir", new_callable=PropertyMock,
-                                            return_value=work))
-            stack.enter_context(patch.object(schedule.Path, "mkdir"))
-            stack.enter_context(patch.object(subprocess, "CREATE_NEW_CONSOLE", 16, create=True))
             spawn = stack.enter_context(patch.object(subprocess, "Popen"))
-            _, definition = schedule.start_registration(plan, "test-rclone")
+            definition = schedule.export_registration(plan, "test-rclone")
+            self.assertEqual(definition.name, plan.name + ".xml")
             self.assertEqual(definition.read_bytes(), plan.xml(enabled=False))
-            spawn.assert_called_once_with(
-                ["schtasks.exe", "/create", "/tn", "\\" + plan.name, "/xml", str(definition), "/rp", "*"],
-                creationflags=16,
-            )
+            self.assertTrue(definition.is_relative_to(Path(work) / "imports"))
+            with self.assertRaises(FileExistsError):
+                schedule.export_registration(plan, "test-rclone")
+            spawn.assert_not_called()
 
     def test_registration_only_counts_matching_enabled_password_task(self):
         plan = sample()

@@ -1,3 +1,4 @@
+from datetime import datetime
 from pathlib import Path
 import queue
 import subprocess
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from backup_core import load_settings
+from backup_core import BackupError, load_settings
 from drive_backup import BackupWindow, set_window_icon, stop_and_reap
 
 
@@ -118,13 +119,34 @@ class ScheduleSelectionTests(unittest.TestCase):
         plan.target = "google:New destination/PC/Work Notes"
         with patch("drive_backup.simpledialog.askstring", return_value="06:00"), \
              patch("drive_backup.backup_schedule.prepare_schedule", return_value=plan) as prepare, \
-             patch("drive_backup.backup_schedule.start_registration") as register, \
+             patch("drive_backup.backup_schedule.export_registration") as register, \
              patch("drive_backup.messagebox.askyesno", return_value=False):
             window.add_daily_backup()
         window.sources.get.assert_called_once_with(2)
         self.assertEqual(prepare.call_args.args[:6], (r"C:\Work Notes", "google:", "New destination",
                                                       "PC", "06:00", "fixture engine"))
         register.assert_not_called()
+
+    def test_wrong_or_missing_import_remains_pending_until_verified(self):
+        window = window_without_ui(Path("unused"))
+        plan = Mock()
+        plan.start = datetime(2026, 12, 16, 6, 0)
+        definition = Mock()
+        window.schedule_registration = plan, definition
+        window.append_log = Mock()
+        window.status_var = Mock()
+        with patch("drive_backup.backup_schedule.activate_registration",
+                   side_effect=[BackupError("Wrong task"), None]) as activate, \
+             patch("drive_backup.messagebox.showerror") as error, \
+             patch("drive_backup.messagebox.showinfo"):
+            window.finish_schedule()
+            error.assert_called_once()
+            self.assertEqual(window.schedule_registration, (plan, definition))
+            definition.unlink.assert_not_called()
+            window.finish_schedule()
+        self.assertEqual(activate.call_count, 2)
+        self.assertIsNone(window.schedule_registration)
+        definition.unlink.assert_called_once_with(missing_ok=True)
 
     def test_multiple_highlights_do_not_prepare_a_schedule(self):
         window = window_without_ui(Path("unused"))

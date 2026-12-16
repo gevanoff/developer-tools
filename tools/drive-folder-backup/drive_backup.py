@@ -64,6 +64,8 @@ class BackupWindow:
         if sys.platform == "win32":
             schedule_menu = tk.Menu(menu, tearoff=False)
             schedule_menu.add_command(label="Add Daily Backup...", command=self.add_daily_backup)
+            schedule_menu.add_command(label="Verify and Enable Imported Backup...", command=self.finish_schedule)
+            schedule_menu.add_command(label="Cancel Pending Setup...", command=self.cancel_schedule)
             schedule_menu.add_command(label="Open Windows Task Scheduler...", command=self.manage_schedules)
             menu.add_cascade(label="Schedule", menu=schedule_menu)
         help_menu = tk.Menu(menu, tearoff=False)
@@ -225,52 +227,74 @@ class BackupWindow:
                 f"Every day at {start} local time, copy only:\n{plan.source}\n\n"
                 f"To Google Drive:\n{plan.target}\n\n"
                 f"Windows account: {plan.account.name}\nrclone configuration: {plan.config}\n\n"
-                "Windows will request this account's password, not its PIN. Enter it only in the "
+                "Import the disabled task in Windows Task Scheduler. Enter your password only in the "
                 "Windows prompt so this task can run with the app closed or after sign-out. "
                 "The app does not see or save it. Existing files on Drive are not deleted.",
                 parent=self.window):
             return
         try:
-            child, definition = backup_schedule.start_registration(plan, self.rclone)
+            definition = backup_schedule.export_registration(plan, self.rclone)
         except (BackupError, OSError) as exc:
             messagebox.showerror("Cannot add daily backup", str(exc), parent=self.window)
             return
-        self.schedule_registration = plan, child, definition
-        self.set_running(True)
-        self.cancel_btn.configure(state="disabled")
-        self.status_var.set("Waiting for Windows...")
-        self.window.after(250, self.finish_schedule)
+        self.schedule_registration = plan, definition
+        self.status_var.set("Waiting for Task Scheduler import")
+        try:
+            self.window.clipboard_clear()
+            self.window.clipboard_append(str(definition))
+            path_help = "Paste the XML path copied to the clipboard."
+        except tk.TclError:
+            path_help = "Use the XML path shown below."
+        self.manage_schedules()
+        messagebox.showinfo(
+            "Import the disabled backup in Windows",
+            "In Windows Task Scheduler, open Task Scheduler Library and choose Import Task. "
+            f"{path_help} Keep the imported task name and settings. "
+            "Enter your Windows password only in Windows' prompt. The task is intentionally disabled."
+            f"\n\nXML: {definition}\n\n"
+            "Return here and choose Schedule > Verify and Enable Imported Backup.",
+            parent=self.window,
+        )
 
     def finish_schedule(self) -> None:
-        plan, child, definition = self.schedule_registration
-        exit_code = child.poll()
-        if exit_code is None:
-            self.window.after(250, self.finish_schedule)
+        if not self.schedule_registration:
+            messagebox.showinfo("Daily Backup", "Start with Schedule > Add Daily Backup.", parent=self.window)
             return
+        if self.worker is not None or self.update_busy or self.config_open():
+            messagebox.showinfo("Daily Backup", "Finish the current operation first.", parent=self.window)
+            return
+        plan, definition = self.schedule_registration
+        try:
+            backup_schedule.activate_registration(plan)
+        except BackupError as exc:
+            messagebox.showerror("Daily backup not verified", str(exc), parent=self.window)
+            return
+        self.clear_pending_schedule()
+        self.append_log(f"Daily task registered: {plan.name} | log: {plan.log}")
+        messagebox.showinfo(
+            "Daily backup registered",
+            f"{plan.name}\nEvery day at {plan.start:%H:%M} local time.\n\n"
+            "Check Task Scheduler for the next and last run. Verify a restore before relying on this backup."
+            f"\n\nLog: {plan.log}",
+            parent=self.window,
+        )
+
+    def cancel_schedule(self) -> None:
+        if self.schedule_registration and messagebox.askyesno(
+                "Cancel backup setup?",
+                "If you already imported the disabled task, delete only that task in "
+                "Windows Task Scheduler before starting over.",
+                parent=self.window):
+            self.clear_pending_schedule()
+
+    def clear_pending_schedule(self) -> None:
+        _, definition = self.schedule_registration
         self.schedule_registration = None
-        self.set_running(False)
         self.status_var.set("Ready")
         try:
             definition.unlink(missing_ok=True)
         except OSError:
-            self.append_log(f"Could not remove the temporary task definition: {definition}")
-        try:
-            if exit_code:
-                raise BackupError(
-                    f"Windows registration ended with code {exit_code}. A cancelled or refused "
-                    "password prompt does not create a verified task. Check Windows Task Scheduler "
-                    "before retrying; your account may need permission to log on as a batch job.")
-            backup_schedule.activate_registration(plan)
-        except BackupError as exc:
-            messagebox.showerror("Daily backup not verified", str(exc), parent=self.window)
-        else:
-            self.append_log(f"Daily task registered: {plan.name} | log: {plan.log}")
-            messagebox.showinfo(
-                "Daily backup registered",
-                f"{plan.name}\nEvery day at {plan.start:%H:%M} local time.\n\n"
-                "Open Windows Task Scheduler to run a test, see the last result, change the time, "
-                f"or disable the job. Verify a restore before relying on this backup.\n\nLog: {plan.log}",
-                parent=self.window)
+            self.append_log(f"Could not remove the exported task definition: {definition}")
 
     def manage_schedules(self) -> None:
         try:
@@ -510,7 +534,7 @@ class BackupWindow:
 
     def close(self) -> None:
         if self.schedule_registration:
-            messagebox.showinfo("Daily Backup", "Finish or cancel the Windows registration prompt first.",
+            messagebox.showinfo("Daily Backup", "Finish setup or choose Schedule > Cancel Pending Setup first.",
                                 parent=self.window)
             return
         if self.update_busy or self.config_open():

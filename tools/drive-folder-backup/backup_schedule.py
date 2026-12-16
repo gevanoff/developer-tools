@@ -236,30 +236,24 @@ def _query_task(name: str) -> subprocess.CompletedProcess:
     return _capture(_windows_tool("schtasks.exe"), "/query", "/tn", "\\" + name, "/xml", "/hresult")
 
 
-def start_registration(plan: DailyBackup, binary: str) -> tuple[subprocess.Popen, Path]:
-    """Start the operating system's interactive task registration, without password access."""
+def export_registration(plan: DailyBackup, binary: str) -> Path:
+    """Export a disabled task for the native Windows import dialog."""
+    if not re.fullmatch(r"[0-9a-f]{32}", plan.registration_id):
+        raise BackupError("This backup is missing its setup identifier.")
     status = _query_task(plan.name).returncode
     if status == 0:
         raise BackupError(f"{plan.name} already exists. Change or remove it in Windows Task Scheduler.")
     if status & 0xFFFFFFFF != TASK_MISSING:
         raise BackupError("Windows could not verify that the task name is unused. No changes made.")
     _stage_engine(Path(binary), Path(plan.engine))
-    Path(plan.log).parent.mkdir(parents=True, exist_ok=True)
-    definition = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=plan.workdir, prefix="task-", suffix=".xml", delete=False) as handle:
-            definition = Path(handle.name)
-            handle.write(plan.xml(enabled=False))
-        # The new native console owns stdio and the password prompt. Never supply /F or /NP.
-        child = subprocess.Popen(
-            [_windows_tool("schtasks.exe"), "/create", "/tn", "\\" + plan.name, "/xml", str(definition), "/rp", "*"],
-            creationflags=subprocess.CREATE_NEW_CONSOLE,
-        )
-    except OSError:
-        if definition is not None:
-            definition.unlink(missing_ok=True)
-        raise
-    return child, definition
+    log_dir = Path(plan.log).parent
+    log_dir.mkdir(parents=True, exist_ok=True)
+    import_dir = log_dir.parent / "imports" / plan.registration_id
+    import_dir.mkdir(parents=True, exist_ok=False)
+    definition = import_dir / (plan.name + ".xml")
+    with definition.open("xb") as handle:
+        handle.write(plan.xml(enabled=False))
+    return definition
 
 
 def _zero_duration(value: str) -> bool:
