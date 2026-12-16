@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 from backup_core import BackupError, canonical_source, copy_command, destination
@@ -37,6 +38,11 @@ class DailyBackup:
     config: str
     engine: str
     log: str
+    registration_id: str = ""
+
+    @property
+    def description(self) -> str:
+        return f"Drive Folder Backup daily copy (no deletions). {self.registration_id}".rstrip()
 
     @property
     def workdir(self) -> str:
@@ -49,10 +55,10 @@ class DailyBackup:
             "--log-file", self.log, "--log-file-max-size=5M", "--log-file-max-backups=3",
         ] + argv[-3:]
 
-    def xml(self) -> bytes:
+    def xml(self, *, enabled: bool = True) -> bytes:
         task = ET.Element("Task", {"version": "1.2", "xmlns": TASK_NAMESPACE})
         registration = ET.SubElement(task, "RegistrationInfo")
-        ET.SubElement(registration, "Description").text = "Drive Folder Backup daily copy (no deletions)."
+        ET.SubElement(registration, "Description").text = self.description
         trigger = ET.SubElement(ET.SubElement(task, "Triggers"), "CalendarTrigger")
         ET.SubElement(trigger, "StartBoundary").text = self.start.isoformat(timespec="seconds")
         ET.SubElement(ET.SubElement(trigger, "ScheduleByDay"), "DaysInterval").text = "1"
@@ -67,6 +73,7 @@ class DailyBackup:
             ("DisallowStartIfOnBatteries", "false"),
             ("StopIfGoingOnBatteries", "false"),
             ("StartWhenAvailable", "true"),
+            ("Enabled", str(enabled).lower()),
             ("WakeToRun", "false"),
             ("ExecutionTimeLimit", "PT20H"),
         ):
@@ -193,7 +200,7 @@ def prepare_schedule(
     # A task must not execute an app EXE that can be rolled back or a temporary PyInstaller path.
     engine = state / "scheduled" / "engine" / _sha256(Path(binary)) / "rclone.exe"
     log = state / "scheduled" / "logs" / (name + ".log")
-    return DailyBackup(name, account, start, str(source_path), target, str(config), str(engine), str(log))
+    return DailyBackup(name, account, start, str(source_path), target, str(config), str(engine), str(log), uuid4().hex)
 
 
 def _stage_engine(source: Path, target: Path) -> None:
@@ -242,7 +249,7 @@ def start_registration(plan: DailyBackup, binary: str) -> tuple[subprocess.Popen
     try:
         with tempfile.NamedTemporaryFile(dir=plan.workdir, prefix="task-", suffix=".xml", delete=False) as handle:
             definition = Path(handle.name)
-            handle.write(plan.xml())
+            handle.write(plan.xml(enabled=False))
         # The new native console owns stdio and the password prompt. Never supply /F or /NP.
         child = subprocess.Popen(
             [_windows_tool("schtasks.exe"), "/create", "/tn", "\\" + plan.name, "/xml", str(definition), "/rp", "*"],
@@ -264,7 +271,7 @@ def _zero_duration(value: str) -> bool:
     ) is not None
 
 
-def verify_registration(plan: DailyBackup) -> None:
+def verify_registration(plan: DailyBackup, *, enabled: bool = True) -> None:
     result = _query_task(plan.name)
     if result.returncode:
         raise BackupError("Windows did not confirm the task. Inspect Task Scheduler before retrying.")
@@ -302,7 +309,10 @@ def verify_registration(plan: DailyBackup) -> None:
             user.casefold() in {plan.account.sid.casefold(), plan.account.name.casefold()}
             and principal[0].findtext("t:LogonType", "", ns) == "Password"
             and principal[0].findtext("t:RunLevel", "LeastPrivilege", ns) == "LeastPrivilege"
-            and task.findtext("./t:Settings/t:Enabled", "true", ns) in ("true", "1")
+            and task.findtext("./t:RegistrationInfo/t:Description", "", ns) == plan.description
+            and task.findtext("./t:Settings/t:Enabled", "true", ns) in (
+                ("true", "1") if enabled else ("false", "0")
+            )
             and task.findtext("./t:Settings/t:MultipleInstancesPolicy", "IgnoreNew", ns) == "IgnoreNew"
             and trigger[0].tag == f"{{{TASK_NAMESPACE}}}CalendarTrigger"
             and start_ok
@@ -319,6 +329,17 @@ def verify_registration(plan: DailyBackup) -> None:
         ):
             return
     raise BackupError("The task returned by Windows differs from the confirmed settings. Inspect it before use.")
+
+
+def activate_registration(plan: DailyBackup) -> None:
+    """Turn on only the verified registration created by this invocation."""
+    if not plan.registration_id:
+        raise BackupError("No registration identifier. The backup was not enabled.")
+    verify_registration(plan, enabled=False)
+    result = _capture(_windows_tool("schtasks.exe"), "/change", "/tn", "\\" + plan.name, "/enable")
+    if result.returncode:
+        raise BackupError("Windows did not confirm enabling the task. Inspect Task Scheduler before retrying.")
+    verify_registration(plan)
 
 
 def open_task_scheduler() -> None:

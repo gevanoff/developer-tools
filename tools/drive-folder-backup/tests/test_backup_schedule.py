@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+from dataclasses import replace
 from datetime import datetime
 import hashlib
 import os
@@ -157,7 +158,7 @@ class RegistrationTests(unittest.TestCase):
             stack.enter_context(patch.object(subprocess, "CREATE_NEW_CONSOLE", 16, create=True))
             spawn = stack.enter_context(patch.object(subprocess, "Popen"))
             _, definition = schedule.start_registration(plan, "test-rclone")
-            self.assertEqual(definition.read_bytes(), plan.xml())
+            self.assertEqual(definition.read_bytes(), plan.xml(enabled=False))
             spawn.assert_called_once_with(
                 ["schtasks.exe", "/create", "/tn", "\\" + plan.name, "/xml", str(definition), "/rp", "*"],
                 creationflags=16,
@@ -184,7 +185,7 @@ class RegistrationTests(unittest.TestCase):
             (change("<Settings>", "<Settings><StartWhenAvailable>false</StartWhenAvailable>"), False),
             (change("<Settings>", "<Settings><StartWhenAvailable>0</StartWhenAvailable>"), False),
             (change("google:", "other:"), False),
-            (change("<Settings>", "<Settings><Enabled>false</Enabled>"), False),
+            (change("<Enabled>true</Enabled>", "<Enabled>false</Enabled>"), False),
             (b"not task XML", False),
         )
         for content, good in fixtures:
@@ -195,6 +196,27 @@ class RegistrationTests(unittest.TestCase):
                 else:
                     with self.assertRaises(BackupError):
                         schedule.verify_registration(plan)
+
+    def test_never_enables_a_mismatched_or_already_enabled_registration(self):
+        plan = replace(sample(), registration_id="fixture-marker")
+        other = replace(plan, registration_id="other-marker")
+        for xml in (other.xml(enabled=False), plan.xml()):
+            with patch.object(schedule, "_query_task", return_value=subprocess.CompletedProcess([], 0, xml)), \
+                 patch.object(schedule, "_capture") as capture:
+                with self.assertRaises(BackupError):
+                    schedule.activate_registration(plan)
+                capture.assert_not_called()
+
+    def test_enables_only_after_disabled_readback_and_checks_again(self):
+        plan = replace(sample(), registration_id="fixture-marker")
+        with patch.object(schedule, "_query_task", side_effect=[
+            subprocess.CompletedProcess([], 0, plan.xml(enabled=False)),
+            subprocess.CompletedProcess([], 0, plan.xml()),
+        ]) as query, patch.object(schedule, "_windows_tool", return_value="schtasks.exe"), \
+                patch.object(schedule, "_capture", return_value=subprocess.CompletedProcess([], 0)) as capture:
+            schedule.activate_registration(plan)
+            capture.assert_called_once_with("schtasks.exe", "/change", "/tn", "\\" + plan.name, "/enable")
+            self.assertEqual(query.call_count, 2)
 
     def test_scheduled_engine_survives_source_removal_and_never_overwrites_wrong_bytes(self):
         with tempfile.TemporaryDirectory() as work:

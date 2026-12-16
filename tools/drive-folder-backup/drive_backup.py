@@ -260,7 +260,7 @@ class BackupWindow:
                     f"Windows registration ended with code {exit_code}. A cancelled or refused "
                     "password prompt does not create a verified task. Check Windows Task Scheduler "
                     "before retrying; your account may need permission to log on as a batch job.")
-            backup_schedule.verify_registration(plan)
+            backup_schedule.activate_registration(plan)
         except BackupError as exc:
             messagebox.showerror("Daily backup not verified", str(exc), parent=self.window)
         else:
