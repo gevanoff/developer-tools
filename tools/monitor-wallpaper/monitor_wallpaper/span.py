@@ -12,7 +12,6 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from .monitors import Monitor, Rect
-from .wallpaper import validate_image
 
 MAX_OUTPUT_PIXELS = 200_000_000
 
@@ -41,7 +40,9 @@ def crop_boxes(source_size: tuple[int, int], rectangles: list[Rect]) -> list[tup
 
 
 def write_crops(source: str | Path, monitors: list[Monitor], directory: Path) -> dict[str, str]:
-    path = validate_image(source)
+    path = Path(source).expanduser().resolve(strict=True)
+    if not path.is_file():
+        raise ValueError(f"Image is not a file: {path}")
     active = [monitor for monitor in monitors if monitor.rect.attached]
     if not active:
         raise ValueError("No attached monitors are available for spanning")
@@ -50,17 +51,23 @@ def write_crops(source: str | Path, monitors: list[Monitor], directory: Path) ->
     # Bind cache identity to source *bytes*, ordered monitor geometry and crop
     # algorithm. An unchanged watcher event must not create another crop set.
     source_digest = hashlib.sha256()
-    # Capture once; hashing and decoding must consume identical bytes even
+    # Capture once; hashing, validation and decoding must consume identical bytes even
     # if another process replaces the source path. Spill large inputs to disk.
     with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snapshot:
         with path.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 source_digest.update(chunk)
                 snapshot.write(chunk)
-        snapshot.seek(0)
-        with Image.open(snapshot) as original:
-            image = ImageOps.exif_transpose(original)
-            image.load()
+        try:
+            snapshot.seek(0)
+            with Image.open(snapshot) as verified:
+                verified.verify()
+            snapshot.seek(0)
+            with Image.open(snapshot) as original:
+                image = ImageOps.exif_transpose(original)
+                image.load()
+        except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise ValueError(f"Cannot read image {path}: {exc}") from exc
     source_hash = source_digest.hexdigest()
     identity = {
         "version": 3,

@@ -1,3 +1,4 @@
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,3 +35,33 @@ class SpanRace(unittest.TestCase):
             for paths, expected in [(first, (255, 0, 0)), (second, (0, 0, 255))]:
                 with Image.open(paths["DISPLAY#A"]) as crop:
                     self.assertEqual(crop.getpixel((0, 0)), expected)
+
+    def test_corrupt_replacement_before_capture_is_not_published(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source.png"
+            replacement = root / "replacement.png"
+            Image.new("RGB", (4, 4), "red").save(source)
+            data = bytearray(source.read_bytes())
+            offset = 8
+            while offset < len(data):
+                size = struct.unpack_from(">I", data, offset)[0]
+                if data[offset + 4:offset + 8] == b"IDAT":
+                    data[offset + 8 + size] ^= 1  # corrupt CRC, not pixels
+                    break
+                offset += 12 + size
+            else:
+                self.fail("Fixture has no IDAT chunk")
+            replacement.write_bytes(data)
+            monitors = [Monitor(0, "DISPLAY#A", Rect(0, 0, 4, 4), "")]
+            real_open = Path.open
+
+            def replace_before_capture(path, *args, **kwargs):
+                if path == source and replacement.exists():
+                    replacement.replace(source)
+                return real_open(path, *args, **kwargs)
+
+            with patch.object(Path, "open", replace_before_capture):
+                with self.assertRaisesRegex(ValueError, "Cannot read image"):
+                    write_crops(source, monitors, root / "crops")
+            self.assertFalse((root / "crops").exists())
