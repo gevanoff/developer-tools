@@ -210,6 +210,28 @@ class ProjectManagementTests(DashboardTestCase):
             self.window.rename_project()
         self.assertEqual(self.window.table.item(row, 0).text(), "alpha app")
 
+    def test_initial_project_and_add_allocate_repo_names(self):
+        from android_build_install_linux import app as app_module, projects
+        first = self.make_project(Path(self.temp.name) / "repo" / "first")
+        second = self.make_project(Path(self.temp.name) / "repo" / "second")
+        with mock.patch.object(projects, "repository_name", return_value="Repo"):
+            win = app_module.MainWindow(initial_project=str(first))
+            try:
+                self.assertEqual(projects.display_name(str(first)), "Repo")
+                self.assertEqual(win.table.item(win._row_for(str(first)), 0).text(), "Repo")
+            finally:
+                win.close()
+            with mock.patch.object(QFileDialog, "getExistingDirectory", return_value=str(second)):
+                self.calls_during_refresh(self.window.add_project)
+        self.assertEqual(projects.display_name(str(second)), "Repo 2")
+        self.assertEqual(self.window.table.item(self.window._row_for(str(second)), 0).text(), "Repo 2")
+        self.select(str(second))
+        with mock.patch.object(QInputDialog, "getText", return_value=("My build", True)):
+            self.window.rename_project()
+        with mock.patch.object(QInputDialog, "getText", return_value=("", True)):
+            self.window.rename_project()
+        self.assertEqual(self.window.detail_name.text(), "Repo 2")
+
     def test_add_offers_every_project_beneath_the_repository(self):
         repo = Path(self.temp.name) / "big repo"
         phone = self.make_project(repo / "phone app")

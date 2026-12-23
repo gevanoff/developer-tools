@@ -1,4 +1,6 @@
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -102,6 +104,66 @@ class NameTests(unittest.TestCase):
         pr.set_name(str(self.project), "chess app")
         self.assertEqual(pr.load_names(), {})
         self.assertEqual(len(pr.set_name(str(self.project), "x" * 200)), pr.NAME_LIMIT)
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required")
+    def test_repo_names_suffixes_and_reset_persist(self):
+        repo = self.project
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                        "git@example.org:org/Chess.git"], check=True)
+        phone, watch = repo / "phone app", repo / "watch app"
+        phone.mkdir()
+        watch.mkdir()
+        pr.initialize_names([str(phone), str(watch)], [])
+        self.assertEqual(pr.display_name(str(phone)), "Chess")
+        self.assertEqual(pr.display_name(str(watch)), "Chess 2")
+        pr.set_name(str(phone), "Custom")
+        self.assertEqual(pr.display_name(str(phone)), "Custom")
+        self.assertEqual(pr.set_name(str(phone), ""), "Chess")
+        self.assertEqual(pr.set_name(str(watch), ""), "Chess 2")
+        third = repo / "third app"
+        third.mkdir()
+        pr.initialize_names([str(third)], [])
+        self.assertEqual(pr.display_name(str(third)), "Chess 3")
+        pr.initialize_names([str(watch)], [])
+        self.assertEqual(pr.display_name(str(watch)), "Chess 2")
+
+    def test_legacy_names_and_existing_folder_defaults_are_preserved(self):
+        existing = self.project
+        legacy = existing / "legacy"
+        legacy.mkdir()
+        pr.core.save_json(pr.names_path(), {str(legacy): "CHESS"})
+        new = existing / "new"
+        new.mkdir()
+        with mock.patch.object(pr, "repository_name", return_value="Chess"):
+            pr.initialize_names([str(existing), str(new), str(legacy)],
+                                [str(existing), str(legacy)])
+        self.assertEqual(pr.display_name(str(existing)), "chess app")
+        self.assertEqual(pr.display_name(str(legacy)), "CHESS")
+        self.assertEqual(pr.display_name(str(new)), "Chess 2")
+        self.assertEqual(pr.set_name(str(legacy), ""), "legacy")
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required")
+    def test_missing_origin_and_non_git_fallback(self):
+        self.assertEqual(pr.repository_name(str(self.project)), "chess app")
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        nested = self.project / "build"
+        nested.mkdir()
+        self.assertEqual(pr.repository_name(str(nested)), "chess app")
+        with mock.patch.object(pr.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(pr.repository_name(str(nested)), "build")
+
+    def test_suffix_limit_and_folder_name_override(self):
+        other = self.project / "other"
+        other.mkdir()
+        base = "X" * pr.NAME_LIMIT
+        with mock.patch.object(pr, "repository_name", return_value=base):
+            pr.initialize_names([str(self.project), str(other)], [])
+        default = base[:-2] + " 2"
+        self.assertEqual(pr.display_name(str(other)), default)
+        self.assertEqual(pr.set_name(str(other), "other"), "other")
+        self.assertEqual(pr.display_name(str(other)), "other")
+        self.assertEqual(pr.set_name(str(other), ""), default)
 
     def test_corrupt_names_file_is_ignored(self):
         pr.names_path().parent.mkdir(parents=True, exist_ok=True)
