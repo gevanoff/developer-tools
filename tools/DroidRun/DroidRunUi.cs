@@ -454,9 +454,12 @@ namespace DroidRun
             get { return rowHeightList == null ? 0 : rowHeightList.ImageSize.Height; }
             set
             {
+                int height = Math.Max(16, Math.Min(256, value));
+                // Replacing this image list resets native ListView layout/scroll state.
+                if (rowHeightList != null && rowHeightList.ImageSize.Height == height) { return; }
                 ImageList old = rowHeightList;
                 rowHeightList = new ImageList();
-                rowHeightList.ImageSize = new Size(1, Math.Max(16, Math.Min(256, value)));
+                rowHeightList.ImageSize = new Size(1, height);
                 SmallImageList = rowHeightList;
                 if (old != null) { old.Dispose(); }
             }
@@ -544,6 +547,19 @@ namespace DroidRun
             }
 
             Color color = kind == CellKind.Muted ? Theme.Muted : (selected ? Theme.SelectedText : Theme.Text);
+            if (kind == CellKind.Muted && text == "Checking...")
+            {
+                // Unknown duration: animate a segment without implying a percentage.
+                Rectangle label = Rectangle.FromLTRB(area.Left, area.Top, area.Right, area.Bottom - 6);
+                TextRenderer.DrawText(g, text, Font, label, color, single | TextFormatFlags.EndEllipsis);
+                Rectangle track = new Rectangle(area.Left, area.Bottom - 6, Math.Max(1, area.Width), 3);
+                using (SolidBrush back = new SolidBrush(Theme.Border)) { g.FillRectangle(back, track); }
+                int segment = Math.Max(1, track.Width / 3);
+                int offset = (int)((uint)Environment.TickCount / 12 % (uint)(track.Width + segment));
+                Rectangle moving = Rectangle.Intersect(track, new Rectangle(track.Left + offset - segment, track.Top, segment, track.Height));
+                using (SolidBrush foreground = new SolidBrush(Theme.Lime)) { g.FillRectangle(foreground, moving); }
+                return;
+            }
             TextRenderer.DrawText(g, text, Font, area, color, single | TextFormatFlags.EndEllipsis);
         }
 
@@ -565,6 +581,20 @@ namespace DroidRun
             TextRenderer.DrawText(g, text, font, Rectangle.Inflate(box, -6, 0), Theme.ToneText(tone),
                 TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.SingleLine |
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        public void AnimateStatusActivity()
+        {
+            if (!OwnerDraw) { return; }
+            // Repaint only the active cell, not the project list or selection.
+            foreach (ListViewItem item in Items)
+            {
+                if (item.SubItems.Count > 4 && item.SubItems[4].Text == "Checking...")
+                {
+                    Rectangle bounds = item.SubItems[4].Bounds;
+                    if (ClientRectangle.IntersectsWith(bounds)) { Invalidate(bounds); }
+                }
+            }
         }
 
         // Keep the last column filling the remaining width so no unpainted (system
@@ -987,13 +1017,15 @@ namespace DroidRun
 
         public void SetDetails(string name, string path, string plan, string planTone, string fix, string settings)
         {
+            bool hadFix = DetailFix.Text.Length > 0;
             DetailName.Text = name ?? string.Empty;
             DetailPath.Text = path ?? string.Empty;
             DetailPlan.Text = plan ?? string.Empty;
             DetailPlan.ForeColor = string.IsNullOrEmpty(planTone) ? Theme.Muted : Theme.ToneText(planTone);
             DetailFix.Text = fix ?? string.Empty;
             DetailSettings.Text = settings ?? string.Empty;
-            LayoutDashboard();
+            // The details text does not otherwise affect the list layout.
+            if (hadFix != (DetailFix.Text.Length > 0)) { LayoutDashboard(); }
         }
 
         // state: idle, running, success, failed, cancelled, cancelling
@@ -1073,11 +1105,13 @@ namespace DroidRun
             int fixedColumns = 0;
             for (int index = 1; index < Projects.Columns.Count - 1; index++)
             {
-                Projects.Columns[index].Width = S(widths[index]);
+                int columnWidth = S(widths[index]);
+                if (Projects.Columns[index].Width != columnWidth) { Projects.Columns[index].Width = columnWidth; }
                 fixedColumns += S(widths[index]);
             }
             int scrollReserve = SystemInformation.VerticalScrollBarWidth;
-            Projects.Columns[0].Width = Math.Max(S(160), inner - 2 - fixedColumns - S(widths[4]) - scrollReserve);
+            int projectWidth = Math.Max(S(160), inner - 2 - fixedColumns - S(widths[4]) - scrollReserve);
+            if (Projects.Columns[0].Width != projectWidth) { Projects.Columns[0].Width = projectWidth; }
             Projects.FillLastColumn();
 
             // Details card

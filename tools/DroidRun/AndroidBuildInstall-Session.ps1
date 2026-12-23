@@ -6,6 +6,7 @@ param(
     [Parameter(DontShow = $true)][switch]$UiSmokeTestOperationSuccess,
     [Parameter(DontShow = $true)][switch]$UiSmokeTestCancellation,
     [Parameter(DontShow = $true)][switch]$UiSmokeTestStatusRefresh,
+    [Parameter(DontShow = $true)][switch]$UiSmokeTestScopedRefresh,
     [Parameter(DontShow = $true)][switch]$UiSmokeTestInheritedOutput,
     [Parameter(DontShow = $true)][string]$UiSmokeTestApkPath,
     [Parameter(DontShow = $true)][string]$UiSmokeTestPreviewPath,
@@ -20,7 +21,7 @@ Add-Type -AssemblyName System.Drawing
 . (Join-Path $PSScriptRoot 'DroidRunProjects.ps1')
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $isUiSmokeTest = $UiSmokeTest -or $UiSmokeTestOperation -or $UiSmokeTestOperationSuccess -or
-    $UiSmokeTestCancellation -or $UiSmokeTestStatusRefresh -or $UiSmokeTestInheritedOutput -or $UiSmokeTestApkPath
+    $UiSmokeTestCancellation -or $UiSmokeTestStatusRefresh -or $UiSmokeTestScopedRefresh -or $UiSmokeTestInheritedOutput -or $UiSmokeTestApkPath
 $appUserModelId = Get-AndroidBuildInstallAppId
 $taskbarIdentityAvailable = $null -ne ('WindowsTools.TaskbarIdentity' -as [type])
 if ($taskbarIdentityAvailable) {
@@ -94,7 +95,9 @@ namespace WindowsTools
             return output.TryDequeue(out line);
         }
 
-        public int Finish()
+        public int Finish() { return Finish(100); }
+
+        public int Finish(int drainMilliseconds)
         {
             if (process == null) { throw new InvalidOperationException("No operation process has been started."); }
             if (IsRunning) { throw new InvalidOperationException("The operation process is still running."); }
@@ -104,7 +107,7 @@ namespace WindowsTools
             // redirected handles after the immediate operation process exits.
             // Give final callbacks a bounded interval, then close our readers
             // instead of waiting indefinitely for descendant-owned handles.
-            System.Threading.Thread.Sleep(100);
+            if (drainMilliseconds > 0) { System.Threading.Thread.Sleep(drainMilliseconds); }
             try { process.CancelOutputRead(); }
             catch { }
             try { process.CancelErrorRead(); }
@@ -151,7 +154,9 @@ namespace WindowsTools
 '@
 }
 
-$stateRoot = if ($env:LOCALAPPDATA) {
+$stateRoot = if ($UiSmokeTestScopedRefresh) {
+    Join-Path ([IO.Path]::GetTempPath()) ("DroidRun scoped smoke {0}" -f [Guid]::NewGuid().ToString('N'))
+} elseif ($env:LOCALAPPDATA) {
     Join-Path $env:LOCALAPPDATA 'WindowsTools\android-build-install'
 } else {
     Join-Path $env:TEMP 'WindowsTools\android-build-install'
@@ -175,6 +180,18 @@ if (Test-Path -LiteralPath $appIconPath -PathType Leaf) {
 
 New-Item -ItemType Directory -Path $stateRoot -Force | Out-Null
 New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
+if ($UiSmokeTestScopedRefresh) {
+    # Exercise the real dashboard, process runner and timer without contacting
+    # Git remotes or an Android device.
+    $statusHelper = Join-Path $stateRoot 'status-fixture.ps1'
+    @'
+param([string]$Project, [string]$PreferencesPath, [string]$OutputJsonPath, [switch]$FetchRemote)
+Start-Sleep -Milliseconds 1200
+[pscustomobject]@{ ProjectPath = $Project; Project = Split-Path -Leaf $Project; GitStatus = 'Current'
+    GitBranch = 'main'; GitDetail = ''; BuildStatus = 'Fresh'; BuildDetail = ''; DeviceStatus = 'Same'
+    DeviceDetail = ''; Device = '' } | ConvertTo-Json | Set-Content -LiteralPath $OutputJsonPath -Encoding UTF8
+'@ | Set-Content -LiteralPath $statusHelper -Encoding UTF8
+}
 
 function ConvertTo-ProcessArgument {
     param([AllowNull()][string]$Value)
@@ -261,7 +278,11 @@ function Remember-Project {
 
     $path = Normalize-ProjectPath -Path $Path
     if (-not (Test-Path -LiteralPath $path -PathType Container)) { return $path }
-    $others = @(Get-SavedProjects | Where-Object { $_ -ne $path })
+    $existing = @(Get-SavedProjects)
+    if ($existing -notcontains $path) {
+        Initialize-DroidRunProjectNames -Paths @($path) -Existing $existing -NamesPath $namesPath
+    }
+    $others = @($existing | Where-Object { $_ -ne $path })
     Save-SavedProjects -Projects (@($path) + $others)
     return $path
 }
@@ -780,7 +801,12 @@ function Select-SavedProjectAction {
         $deviceText = if ($pref.deviceSerial) { $pref.deviceSerial } else { 'automatic' }
         $launchText = if ($pref.autoLaunch) { 'on' } else { 'off' }
         $settingsText = (@("Task $($pref.gradleTask)", "APK $apkText", "JDK $javaText", "Device $deviceText", "Auto-launch $launchText") -join $dot)
-        $view.SetDetails((Get-DroidRunProjectName -Path $path -NamesPath $namesPath), $path, "$marker  $($preview.Headline)", $planTone, $preview.Fix, $settingsText)
+        $plan = "$marker  $($preview.Headline)"
+        if ($item.SubItems[4].Text -in @('Queued', 'Checking...')) {
+            $plan = "Status refresh $($item.SubItems[4].Text.ToLowerInvariant()) (showing last result)"
+            $planTone = ''
+        }
+        $view.SetDetails($item.Text, $path, $plan, $planTone, $preview.Fix, $settingsText)
     }
 
     $dashboardState = [pscustomobject]@{
@@ -788,8 +814,12 @@ function Select-SavedProjectAction {
         Operation = $null
         StatusRefresh = $null
         PendingInitialProject = $null
+        PendingOperation = $null
         LastExitCode = 0
         SmokeCancelTimer = $null
+        SmokeScopedPhase = 0
+        SmokeRows = $null
+        SmokeFirstChecked = $null
     }
 
     $statusTimer = New-Object System.Windows.Forms.Timer
@@ -826,9 +856,34 @@ function Select-SavedProjectAction {
         $item.SubItems[3].Text = [string]$Result.DeviceStatus
         $item.SubItems[3].Tag = New-DroidRunChipCell -Status ([string]$Result.DeviceStatus)
         $item.SubItems[4].Text = $CheckedText
+        $item.SubItems[4].Tag = $null
         $item.ToolTipText = "Git: $gitDisplay`n$($Result.GitDetail)`nBuild: $($Result.BuildStatus). $($Result.BuildDetail)`nDevice: $($Result.DeviceStatus). $($Result.DeviceDetail)"
-        $list.Invalidate()
+        $list.Invalidate($item.Bounds)
         if ($item.Selected) { & $refreshSummary }
+    }
+
+    $markStatusRow = {
+        param([string]$ProjectPath, [string]$Status)
+        foreach ($item in $list.Items) {
+            if (([string]$item.Tag) -ine $ProjectPath) { continue }
+            $cell = $item.SubItems[4]
+            if ($Status -eq 'Queued') { $cell.Tag = $cell.Text }
+            $cell.Text = $Status
+            $list.Invalidate($item.Bounds)
+            if ($item.Selected) { & $refreshSummary }
+            break
+        }
+    }
+
+    $clearPendingStatusRows = {
+        foreach ($item in $list.Items) {
+            $cell = $item.SubItems[4]
+            if ($cell.Text -in @('Queued', 'Checking...')) {
+                $cell.Text = if ($cell.Tag) { [string]$cell.Tag } else { 'Not checked' }
+                $cell.Tag = $null
+                $list.Invalidate($item.Bounds)
+            }
+        }
     }
 
     $newUnknownStatus = {
@@ -870,13 +925,14 @@ function Select-SavedProjectAction {
         $completed = $dashboardState.StatusRefresh.Completed
         $total = $dashboardState.StatusRefresh.Projects.Count
         $wasCancelled = $dashboardState.StatusRefresh.CancelRequested
+        & $clearPendingStatusRows
         $dashboardState.StatusRefresh = $null
         $statusTimer.Stop()
         $form.Text = 'DroidRun'
         if ($null -ne $trayIcon) { $trayIcon.Text = 'DroidRun' }
         $statusTimestamp.Text = if ($Message) {
             $Message
-        } elseif ($total -lt @(Get-SavedProjects).Count) {
+        } elseif ($total -lt $list.Items.Count) {
             $scope = if ($total -eq 1) { '1 project' } else { "$total projects" }
             "Checked ${scope}: $(Get-Date -Format 'HH:mm:ss') ($completed/$total)"
         } else {
@@ -884,6 +940,59 @@ function Select-SavedProjectAction {
         }
         & $setOperationControls
         & $refreshSummary
+
+        if ($UiSmokeTestScopedRefresh) {
+            $rows = $dashboardState.SmokeRows
+            if ($dashboardState.SmokeScopedPhase -eq 1) {
+                if ($total -ne 1 -or $completed -ne 1 -or $rows[0].SubItems[2].Text -ne 'Fresh' -or
+                    $rows[1].SubItems[4].Text -ne '12:34:56' -or -not $rows[1].Selected -or
+                    -not [object]::ReferenceEquals($rows[1], $list.Items[1])) {
+                    throw 'Scoped post-operation refresh changed the wrong row or selection.'
+                }
+                $dashboardState.SmokeScopedPhase = 2
+                & $refreshRows $false
+                if ($rows[0].SubItems[4].Text -ne 'Checking...' -or $rows[1].SubItems[4].Text -ne 'Queued') {
+                    throw 'Active and pending rows did not have separate indicators.'
+                }
+                $refresh.PerformClick()
+                return
+            }
+            if ($dashboardState.SmokeScopedPhase -eq 2) {
+                if (-not $wasCancelled -or $rows[0].SubItems[4].Text -notmatch '^\d\d:\d\d:\d\d$' -or
+                    $rows[1].SubItems[4].Text -ne '12:34:56' -or -not $rows[1].Selected) {
+                    throw 'Cancelling status refresh did not restore cached labels.'
+                }
+                # Explicit action should stop the new background batch, then
+                # start on the captured project even if selection moves again.
+                $dashboardState.SmokeScopedPhase = 3
+                $dashboardState.SmokeFirstChecked = $rows[0].SubItems[4].Text
+                & $refreshRows $false
+                & $startOperation 'SmokeSuccess' ([string]$rows[1].Tag)
+                if ($null -eq $dashboardState.PendingOperation -or $null -ne $dashboardState.Operation) {
+                    throw 'A user operation overlapped an active status check.'
+                }
+                $list.SelectedItems.Clear()
+                $rows[0].Selected = $true
+                return
+            }
+            if ($dashboardState.SmokeScopedPhase -eq 3) {
+                if (-not $wasCancelled -or $null -eq $dashboardState.PendingOperation -or
+                    $rows[0].SubItems[4].Text -ne $dashboardState.SmokeFirstChecked) {
+                    throw 'User operation preemption did not stop and restore the previous refresh.'
+                }
+                $dashboardState.SmokeScopedPhase = 4
+                # Fall through to the real pending-operation dispatch.
+            }
+            elseif ($dashboardState.SmokeScopedPhase -eq 4) {
+                if ($total -ne 1 -or $completed -ne 1 -or $rows[1].SubItems[2].Text -ne 'Fresh' -or
+                    $rows[0].SubItems[4].Text -ne $dashboardState.SmokeFirstChecked -or -not $rows[0].Selected) {
+                    throw 'The interrupted refresh resumed or the pending operation targeted the wrong project.'
+                }
+                Write-Host 'UI scoped refresh smoke: PASS (captured project, stable rows, navigation, pending/active indicators, cancellation and operation preemption)'
+                $form.Close()
+                return
+            }
+        }
 
         if ($UiSmokeTestStatusRefresh) {
             Write-Host "UI status smoke result: $completed/$total"
@@ -894,7 +1003,15 @@ function Select-SavedProjectAction {
             return
         }
 
-        if ($wasCancelled) {
+        if ($null -ne $dashboardState.PendingOperation) {
+            # Explicit user action takes priority, but only after the status
+            # subprocess has stopped. Never overlap Git or ADB operations.
+            $pending = $dashboardState.PendingOperation
+            $dashboardState.PendingOperation = $null
+            $dashboardState.PendingInitialProject = $null
+            & $startOperation $pending.Action $pending.ProjectPath $pending.SelectedApk
+        }
+        elseif ($wasCancelled) {
             $dashboardState.PendingInitialProject = $null
         }
         elseif ($dashboardState.PendingInitialProject) {
@@ -935,8 +1052,10 @@ function Select-SavedProjectAction {
         $refreshState.OutputPath = $outputPath
         $refreshState.CurrentProject = $projectPath
         $refreshState.CurrentStartedAt = Get-Date
+        $refreshState.CurrentExitedAt = $null
         $refreshState.TimedOut = $false
         $position = $refreshState.Index + 1
+        & $markStatusRow $projectPath 'Checking...'
         $statusTimestamp.Text = "Checking $position/$($refreshState.Projects.Count): $(Get-DroidRunProjectName -Path $projectPath -NamesPath $namesPath)"
         $form.Text = 'DroidRun - Refreshing status...'
         if ($null -ne $trayIcon) { $trayIcon.Text = "DroidRun - Status $position/$($refreshState.Projects.Count)" }
@@ -948,9 +1067,11 @@ function Select-SavedProjectAction {
         catch {
             $detail = "Status process could not be started: $($_.Exception.Message)"
             & $setStatusRow -Result (& $newUnknownStatus -ProjectPath $projectPath -Detail $detail) -CheckedText 'Failed'
+            $refreshState.Completed++
             & $cleanupStatusProcess
             $refreshState.Index++
-            & $startNextStatusProject
+            # Continue via the timer instead of recursing on repeated failures.
+            $statusTimer.Start()
         }
     }
 
@@ -967,16 +1088,26 @@ function Select-SavedProjectAction {
             return
         }
 
-        if (-not $refreshState.TimedOut -and
+        if ($runnerInstance.IsRunning -and -not $refreshState.TimedOut -and
             ((Get-Date) - $refreshState.CurrentStartedAt).TotalSeconds -ge $refreshState.TimeoutSeconds) {
             $refreshState.TimedOut = $true
             $statusTimestamp.Text = "Status timed out; stopping $(Split-Path -Leaf $refreshState.CurrentProject)..."
             $runnerInstance.Cancel()
         }
 
-        if ($runnerInstance.IsRunning) { return }
+        if ($runnerInstance.IsRunning) {
+            $list.AnimateStatusActivity()
+            return
+        }
 
-        try { $exitCode = $runnerInstance.Finish() } catch { $exitCode = 1 }
+        # Let final asynchronous output callbacks arrive without sleeping on the
+        # UI thread. Closing the readers is still bounded even when inherited.
+        if ($null -eq $refreshState.CurrentExitedAt) {
+            $refreshState.CurrentExitedAt = Get-Date
+            return
+        }
+        if (((Get-Date) - $refreshState.CurrentExitedAt).TotalMilliseconds -lt 100) { return }
+        try { $exitCode = $runnerInstance.Finish(0) } catch { $exitCode = 1 }
         $diagnostics = New-Object System.Collections.Generic.List[string]
         $line = $null
         while ($runnerInstance.TryDequeue([ref]$line)) {
@@ -996,7 +1127,9 @@ function Select-SavedProjectAction {
         elseif ($exitCode -eq 0 -and (Test-Path -LiteralPath $refreshState.OutputPath -PathType Leaf)) {
             try {
                 $statusResults = @(Get-Content -LiteralPath $refreshState.OutputPath -Raw | ConvertFrom-Json)
-                if ($statusResults.Count -eq 0) { throw 'Status helper returned no project result.' }
+                if ($statusResults.Count -ne 1 -or ([string]$statusResults[0].ProjectPath) -ine $projectPath) {
+                    throw 'Status helper returned an unexpected project result.'
+                }
                 & $setStatusRow -Result $statusResults[0]
             }
             catch {
@@ -1019,64 +1152,63 @@ function Select-SavedProjectAction {
     })
 
     $refreshRows = {
-        # Rebuilds the list from the saved projects and checks Only (or every project when
-        # Only is empty). Rows that are not checked keep their previous result.
-        param([bool]$FetchRemote = $true, [string[]]$Only = @())
+        # Reconcile membership/order only when saved projects change. A normal
+        # refresh keeps the native rows, selection, focus and scroll position.
+        param([bool]$FetchRemote = $true, [string[]]$Only = @(), [switch]$SkipChecks, [switch]$KeepRows)
 
         if ($null -ne $dashboardState.StatusRefresh -or $null -ne $dashboardState.Operation) { return }
-        $projects = @(Get-SavedProjects)
-        # Typed so one project stays an array; StatusRefresh indexes Projects[0].
+        [string[]]$projects = if ($KeepRows) { @($list.Items | ForEach-Object { [string]$_.Tag }) } else { @(Get-SavedProjects) }
         [string[]]$targets = @(Get-DroidRunProjectsToCheck -Projects $projects -Only $Only)
-        $names = Get-DroidRunProjectNames -NamesPath $namesPath
-        $selectedBefore = @(& $selectedPaths)
-        $cached = @{}
-        foreach ($existing in $list.Items) {
-            $values = @()
-            $tags = @()
-            foreach ($subItem in $existing.SubItems) {
-                $values += [string]$subItem.Text
-                $tags += , $subItem.Tag
-            }
-            $cached[[string]$existing.Tag] = [pscustomobject]@{
-                Values = $values
-                Tags = $tags
-                ToolTipText = $existing.ToolTipText
-            }
-        }
+        if ($SkipChecks) { $targets = @() }
 
-        $list.BeginUpdate()
-        try {
-            $list.Items.Clear()
-            foreach ($projectPath in $projects) {
-                $entry = $cached[[string]$projectPath]
-                $isTarget = @($targets | Where-Object { $_ -ieq $projectPath }).Count -gt 0
-                $displayName = Get-DroidRunProjectName -Path $projectPath -Names $names
-                if ($null -ne $entry -and $entry.Values.Count -ge 4) {
-                    # Keep the previous result visible until this project is rechecked.
-                    $item = New-Object System.Windows.Forms.ListViewItem($displayName)
-                    for ($index = 1; $index -lt 4; $index++) {
-                        $subItem = $item.SubItems.Add($entry.Values[$index])
-                        $subItem.Tag = $entry.Tags[$index]
-                    }
-                    $checkedText = if ($isTarget) { 'Queued' } elseif ($entry.Values.Count -ge 5) { $entry.Values[4] } else { 'Not checked' }
-                    [void]$item.SubItems.Add($checkedText)
-                    $item.ToolTipText = $entry.ToolTipText
-                }
-                else {
-                    $item = New-Object System.Windows.Forms.ListViewItem($displayName)
-                    $placeholder = if ($isTarget) { 'Checking...' } else { 'Unknown' }
-                    for ($index = 1; $index -lt 4; $index++) {
-                        $subItem = $item.SubItems.Add($placeholder)
-                        $subItem.Tag = New-DroidRunChipCell -Status $placeholder
-                    }
-                    [void]$item.SubItems.Add($(if ($isTarget) { 'Queued' } else { 'Not checked' }))
-                }
-                $item.Tag = $projectPath
-                [void]$list.Items.Add($item)
-                if (@($selectedBefore | Where-Object { $_ -ieq $projectPath }).Count -gt 0) { $item.Selected = $true }
-            }
+        if ($KeepRows) {
+            # Post-operation checks do not even probe other saved folders or
+            # reload names. The captured operation path determines what changes.
+            foreach ($target in $targets) { & $markStatusRow $target 'Queued' }
         }
-        finally { $list.EndUpdate() }
+        else {
+            $names = Get-DroidRunProjectNames -NamesPath $namesPath
+            $list.BeginUpdate()
+            try {
+                # Remove only missing rows, keep all matching rows and cached statuses.
+                for ($index = $list.Items.Count - 1; $index -ge 0; $index--) {
+                    if ($projects -notcontains [string]$list.Items[$index].Tag) { $list.Items.RemoveAt($index) }
+                }
+                for ($index = 0; $index -lt $projects.Count; $index++) {
+                    $projectPath = [string]$projects[$index]
+                    $item = $null
+                    foreach ($candidate in $list.Items) {
+                        if (([string]$candidate.Tag) -ieq $projectPath) { $item = $candidate; break }
+                    }
+                    $displayName = Get-DroidRunProjectName -Path $projectPath -Names $names
+                    if ($null -eq $item) {
+                        $item = New-Object System.Windows.Forms.ListViewItem($displayName)
+                        for ($column = 1; $column -lt 4; $column++) {
+                            $subItem = $item.SubItems.Add('Unknown')
+                            $subItem.Tag = New-DroidRunChipCell -Status 'Unknown'
+                        }
+                        [void]$item.SubItems.Add('Not checked')
+                        $item.Tag = $projectPath
+                        [void]$list.Items.Insert($index, $item)
+                    }
+                    elseif ($item.Index -ne $index) {
+                        $selected = $item.Selected
+                        $focused = $item.Focused
+                        $list.Items.Remove($item)
+                        [void]$list.Items.Insert($index, $item)
+                        $item.Selected = $selected
+                        $item.Focused = $focused
+                    }
+                    if ($item.Text -cne $displayName) { $item.Text = $displayName }
+                    if ($targets -contains $projectPath) {
+                        $cell = $item.SubItems[4]
+                        $cell.Tag = $cell.Text
+                        $cell.Text = 'Queued'
+                    }
+                }
+            }
+            finally { $list.EndUpdate() }
+        }
 
         # Nothing is selected by default, so Refresh All means every project.
         $view.ShowEmpty($projects.Count -eq 0)
@@ -1084,7 +1216,6 @@ function Select-SavedProjectAction {
         & $refreshSummary
         if ($projects.Count -eq 0 -or $targets.Count -eq 0) {
             if ($projects.Count -eq 0) { $statusTimestamp.Text = 'No saved projects.' }
-            & $refreshSummary
             & $setOperationControls
             return
         }
@@ -1099,6 +1230,7 @@ function Select-SavedProjectAction {
             CurrentRunner = $null
             CurrentProject = $null
             CurrentStartedAt = $null
+            CurrentExitedAt = $null
             OutputPath = $null
             TimedOut = $false
         }
@@ -1129,21 +1261,25 @@ function Select-SavedProjectAction {
         $busy = ($null -ne $dashboardState.Operation)
         $statusBusy = ($null -ne $dashboardState.StatusRefresh)
         $anyBusy = $busy -or $statusBusy
+        $operationPending = ($null -ne $dashboardState.PendingOperation)
         $selected = ($list.SelectedItems.Count -eq 1)
+        $canStartOperation = $selected -and -not $busy -and -not $operationPending
 
-        $list.Enabled = -not $busy
+        # Selection is navigation, not an operation. Keep it available even
+        # while status checks or the captured-project operation are running.
+        $list.Enabled = $true
         $add.Enabled = -not $anyBusy
         $remove.Enabled = $selected -and -not $anyBusy
         $reports.Enabled = -not $busy
         $scan.Enabled = -not $anyBusy
         $refresh.Enabled = -not $busy
         $refresh.Text = if ($statusBusy) { '&Cancel Refresh' } else { Get-DroidRunRefreshLabel -SelectedCount $list.SelectedItems.Count }
-        $gitPull.Enabled = $selected -and -not $anyBusy
+        $gitPull.Enabled = $canStartOperation
         $settings.Enabled = $selected -and -not $anyBusy
-        $rename.Enabled = $selected -and -not $anyBusy
-        $sync.Enabled = $selected -and -not $anyBusy
-        $build.Enabled = $selected -and -not $anyBusy
-        $installApk.Enabled = $selected -and -not $anyBusy
+        $rename.Enabled = $selected -and -not $busy -and -not $operationPending
+        $sync.Enabled = $canStartOperation
+        $build.Enabled = $canStartOperation
+        $installApk.Enabled = $canStartOperation
         $cancelOperation.Enabled = $busy -and -not $dashboardState.CancelRequested
         if ($null -ne $trayCancel) {
             $trayCancel.Enabled = $anyBusy
@@ -1155,7 +1291,6 @@ function Select-SavedProjectAction {
                 'Cancel Current Operation'
             }
         }
-        & $layoutDashboard
     }
 
     $operationTimer = New-Object System.Windows.Forms.Timer
@@ -1243,7 +1378,25 @@ function Select-SavedProjectAction {
             $form.Close()
             return
         }
-        & $refreshRows $false
+        & $refreshRows $false @($operation.ProjectPath) -KeepRows
+        if ($UiSmokeTestScopedRefresh) {
+            $rows = $dashboardState.SmokeRows
+            $targetIndex = if ($dashboardState.SmokeScopedPhase -eq 4) { 1 } else { 0 }
+            $otherIndex = 1 - $targetIndex
+            $otherChecked = if ($targetIndex -eq 0) { '12:34:56' } else { $dashboardState.SmokeFirstChecked }
+            if ($dashboardState.StatusRefresh.Projects.Count -ne 1 -or
+                $dashboardState.StatusRefresh.Projects[0] -ine [string]$rows[$targetIndex].Tag -or
+                -not [object]::ReferenceEquals($rows[$targetIndex], $list.Items[$targetIndex]) -or
+                $rows[$targetIndex].SubItems[4].Text -ne 'Checking...' -or $rows[$otherIndex].SubItems[4].Text -ne $otherChecked -or
+                -not $list.Enabled -or -not $sync.Enabled -or -not $rename.Enabled) {
+                throw 'Post-operation refresh did not stay scoped and navigable.'
+            }
+            $list.SelectedItems.Clear()
+            $rows[$targetIndex].Selected = $true
+            if ($view.DetailPlan.Text -notlike '*showing last result*') { throw 'Checking row did not identify cached results.' }
+            $list.SelectedItems.Clear()
+            $rows[$otherIndex].Selected = $true
+        }
     }
 
     $operationTimer.Add_Tick({
@@ -1274,12 +1427,24 @@ function Select-SavedProjectAction {
             [string]$SelectedApk
         )
 
-        if ($null -ne $dashboardState.Operation -or $null -ne $dashboardState.StatusRefresh) { return }
+        if ($null -ne $dashboardState.Operation -or $null -ne $dashboardState.PendingOperation) { return }
         if (-not $ProjectPath -and $Action -notlike 'Smoke*') { $ProjectPath = & $selectedPath }
-        if ($Action -eq 'SmokeSuccess') { $ProjectPath = '(UI success smoke test)' }
+        if ($Action -eq 'SmokeSuccess' -and -not $UiSmokeTestScopedRefresh) { $ProjectPath = '(UI success smoke test)' }
         if ($Action -eq 'SmokeCancel') { $ProjectPath = '(UI cancellation smoke test)' }
         if ($Action -eq 'SmokeInheritedOutput') { $ProjectPath = '(UI inherited-output smoke test)' }
         if (-not $ProjectPath) { return }
+
+        if ($null -ne $dashboardState.StatusRefresh) {
+            $dashboardState.PendingOperation = [pscustomobject]@{
+                Action = $Action; ProjectPath = $ProjectPath; SelectedApk = $SelectedApk
+            }
+            $dashboardState.StatusRefresh.CancelRequested = $true
+            $statusTimestamp.Text = 'Stopping status refresh for requested operation...'
+            & $setOperationControls
+            if ($null -ne $dashboardState.StatusRefresh.CurrentRunner) { $dashboardState.StatusRefresh.CurrentRunner.Cancel() }
+            else { & $finishStatusRefresh 'Status refresh cancelled.' }
+            return
+        }
 
         $displayName = if ($Action -eq 'Sync') {
             'Sync & Run'
@@ -1431,6 +1596,14 @@ function Select-SavedProjectAction {
             return
         }
         if ($chosen.Count -eq 0) { return }
+        try {
+            # Allocate suffixes in picker order, not reverse insertion order.
+            Initialize-DroidRunProjectNames -Paths $chosen -Existing @(Get-SavedProjects) -NamesPath $namesPath
+        }
+        catch {
+            [void][System.Windows.Forms.MessageBox]::Show($form, "Could not save default project names: $($_.Exception.Message)", 'Add projects')
+            return
+        }
         $added = New-Object System.Collections.Generic.List[string]
         # Remember-Project puts each path first, so add in reverse to keep the listed order.
         for ($index = $chosen.Count - 1; $index -ge 0; $index--) {
@@ -1446,10 +1619,10 @@ function Select-SavedProjectAction {
 
     $renameProject = {
         $path = & $selectedPath
-        if (-not $path -or $null -ne $dashboardState.Operation -or $null -ne $dashboardState.StatusRefresh) { return }
-        $folderName = Split-Path -Leaf $path
+        if (-not $path -or $null -ne $dashboardState.Operation -or $null -ne $dashboardState.PendingOperation) { return }
+        $defaultName = Get-DroidRunDefaultProjectName -Path $path -NamesPath $namesPath
         $prompt = [DroidRun.TextPromptDialog]::new('Rename project',
-            "Name shown in DroidRun for $path.`nLeave it empty to use the folder name ($folderName). The folder itself is not renamed.",
+            "Name shown in DroidRun for $path.`nLeave it empty to use the default name ($defaultName). The folder itself is not renamed.",
             (Get-DroidRunProjectName -Path $path -NamesPath $namesPath))
         try {
             if ($null -ne $appIcon) { $prompt.Dialog.Icon = $appIcon }
@@ -1500,15 +1673,17 @@ function Select-SavedProjectAction {
         if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
         $remaining = @(Get-SavedProjects | Where-Object { $_ -ine $path })
         Save-SavedProjects -Projects $remaining
-        & $refreshRows $false
+        & $refreshRows $false -SkipChecks
     })
 
     $reports.Add_Click({ Show-Reports -Owner $form })
     $scan.Add_Click({ Show-DeviceScan -Owner $form -OnProgress { param($text) $statusTimestamp.Text = $text; $statusTimestamp.Refresh() } })
     $refresh.Add_Click({
         if ($null -ne $dashboardState.StatusRefresh) {
+            $dashboardState.PendingOperation = $null
             $dashboardState.StatusRefresh.CancelRequested = $true
             $statusTimestamp.Text = 'Cancelling status refresh...'
+            & $setOperationControls
             if ($null -ne $dashboardState.StatusRefresh.CurrentRunner) {
                 $dashboardState.StatusRefresh.CurrentRunner.Cancel()
             }
@@ -1530,7 +1705,7 @@ function Select-SavedProjectAction {
         $path = & $selectedPath
         if (-not $path) { return }
         Invoke-ProjectSettings -ProjectPath $path
-        & $refreshRows $false
+        & $refreshRows $false @($path) -KeepRows
     })
 
     # Smoke-test only: fill the dashboard with representative rows and capture it.
@@ -1581,7 +1756,7 @@ function Select-SavedProjectAction {
 
     $form.Add_Shown({
         if ($UiSmokeTest -and -not $UiSmokeTestOperation -and -not $UiSmokeTestOperationSuccess -and
-            -not $UiSmokeTestCancellation -and -not $UiSmokeTestStatusRefresh -and -not $UiSmokeTestInheritedOutput) {
+            -not $UiSmokeTestCancellation -and -not $UiSmokeTestStatusRefresh -and -not $UiSmokeTestScopedRefresh -and -not $UiSmokeTestInheritedOutput) {
             if ($taskbarIdentityAvailable -and -not $taskbarIdentityState.Applied) {
                 throw "Taskbar identity could not be applied: $($taskbarIdentityState.Error)"
             }
@@ -1661,6 +1836,20 @@ function Select-SavedProjectAction {
             Write-Host 'UI Install APK button: visible and unobstructed'
             Write-Host 'UI layout: buttons and cards fit at 900x680, 1180x760, and 1600x900'
             $form.Close()
+            return
+        }
+        if ($UiSmokeTestScopedRefresh) {
+            $fixtureProjects = @((Join-Path $stateRoot 'one project'), (Join-Path $stateRoot 'two project'))
+            foreach ($path in $fixtureProjects) { New-Item -ItemType Directory -Path $path | Out-Null }
+            Save-SavedProjects -Projects $fixtureProjects
+            & $refreshRows $false -SkipChecks
+            $dashboardState.SmokeRows = @($list.Items[0], $list.Items[1])
+            foreach ($item in $list.Items) { $item.SubItems[4].Text = '12:34:56' }
+            $dashboardState.SmokeScopedPhase = 1
+            $list.Items[0].Selected = $true
+            & $startOperation 'SmokeSuccess' $fixtureProjects[0]
+            $list.SelectedItems.Clear()
+            $list.Items[1].Selected = $true
             return
         }
         if ($UiSmokeTestApkPath) {
@@ -1775,6 +1964,11 @@ if ($Project) {
     catch { $initialProject = $Project }
 }
 
-$lastExitCode = Select-SavedProjectAction -InitialProject $initialProject
-if ($null -ne $appIcon) { $appIcon.Dispose() }
+try { $lastExitCode = Select-SavedProjectAction -InitialProject $initialProject }
+finally {
+    if ($null -ne $appIcon) { $appIcon.Dispose() }
+    if ($UiSmokeTestScopedRefresh -and (Split-Path -Leaf $stateRoot) -like 'DroidRun scoped smoke *') {
+        Remove-Item -LiteralPath $stateRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 exit $lastExitCode
