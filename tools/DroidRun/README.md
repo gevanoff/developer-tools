@@ -34,7 +34,7 @@ The project remains responsible for its build dependencies and Android SDK compo
 2. Double-click `Build-And-Install-Android.bat`.
 3. The dashboard refreshes each saved project and displays its **Git**, **Local Build**, and **Device** state.
 4. Select a project and use **Sync & Run** for the normal development loop, or choose an explicit lower-level action when needed.
-5. Follow live output in the dashboard while the operation runs. After Build & Install or Sync & Run finishes, project status refreshes for additional work.
+5. Follow live output in the dashboard while the operation runs. After Build & Install or Sync & Run finishes, DroidRun rechecks only the project that ran, even if you select a different project meanwhile.
 
 The available actions are:
 
@@ -63,7 +63,7 @@ New projects are selected and checked as soon as they are added.
 
 ## Project names
 
-DroidRun shows each project under its folder name until you rename it. Select a project and click **Rename...** (or press F2). The name is used in the project list, the selected-project card, Settings, Reports, and Device scan. Leave the name empty to go back to the folder name. Renaming never renames the folder; names are stored in `project-names.json` next to the saved project list.
+New projects default to the Git repository name (from the local origin URL, or repository root if no origin exists); non-Git projects use their folder name. Multiple projects with the same default name get stable numeric suffixes. Existing saved names are preserved. Select a project and click **Rename...** (or press F2). The name is used in the project list, the selected-project card, Settings, Reports, and Device scan. Leave the name empty to restore the saved default for that project. Renaming never renames the folder; defaults and overrides are stored separately in `project-names.json` next to the saved project list.
 
 ## Refreshing some projects
 
@@ -163,7 +163,7 @@ Examples include:
 - **Preferred absent** — the remembered device is not currently connected/authorized;
 - **Unknown** — an exact comparison cannot safely be made.
 
-Status refreshes run in the background one project at a time, so the dashboard remains responsive. Existing results appear immediately as cached rows; the **Checked** column changes from **Queued** to a check time as each project completes. The upper-right status text shows overall progress. **Cancel Refresh** stops the current status subprocess and leaves completed rows intact, and an unresponsive project check is cancelled after 60 seconds instead of freezing the whole dashboard.
+Status refreshes run in the background one project at a time. Existing rows, cached results, selection and scroll are retained; the **Checked** column shows **Queued**, then **Checking...** with a moving activity bar, then the check time or failure. The selected-project card identifies cached results while that project is waiting or checking. You can continue selecting projects, view details, open reports, or rename a project. Starting Sync & Run, Build & Install, Install APK or Git Pull interrupts the status refresh, waits for its subprocess to stop, and runs the action on the project you chose, without overlapping Git or ADB activity. **Cancel Refresh** restores previous check labels on unfinished rows and leaves completed results intact. A project check that has not finished after 60 seconds is cancelled. Settings, Add, Remove and device-wide Scan remain disabled until the refresh stops.
 
 Hovering a status row shows more detailed Git/build/device diagnostics.
 
@@ -494,6 +494,7 @@ To check the dashboard layout and save screenshots with sample data at 900x680, 
 
 ```powershell
 .\AndroidBuildInstall-Session.ps1 -UiSmokeTest -UiSmokeTestPreviewPath "$env:TEMP\droidrun-preview.png"
+.\AndroidBuildInstall-Session.ps1 -UiSmokeTestScopedRefresh
 ```
 
 The Git column shows the checked-out branch before its status chip, for example

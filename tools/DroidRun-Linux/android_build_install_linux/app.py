@@ -589,6 +589,7 @@ class MainWindow(QMainWindow):
         self.elapsed_timer.timeout.connect(self._tick_elapsed)
 
         if self.initial_project:
+            projects.initialize_names([self.initial_project], core.load_projects())
             core.remember_project(self.initial_project)
         self.reload_rows()
         self.select_project(self.initial_project)
@@ -1178,6 +1179,7 @@ class MainWindow(QMainWindow):
         chosen = self.choose_projects(found)
         if not chosen:
             return
+        projects.initialize_names(chosen, core.load_projects())
         for project in reversed(chosen):
             core.remember_project(project)
         self.reload_rows()
@@ -1208,12 +1210,12 @@ class MainWindow(QMainWindow):
         project = self.selected_project()
         if not project or self.busy or self.refreshing:
             return
-        folder = Path(project).name
+        automatic = projects.default_name(project)
         current = projects.display_name(project)
         name, ok = QInputDialog.getText(
             self, "Rename project",
             f"Name shown in DroidRun for {display_path(project)}.\n"
-            f"Leave it empty to use the folder name ({folder}). The folder itself is not renamed.",
+            f"Leave it empty to use the default name ({automatic}). The folder itself is not renamed.",
             QLineEdit.Normal, current)
         if not ok:
             return

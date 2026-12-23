@@ -59,6 +59,8 @@ When automated tests are warranted, keep them close to the utility and document 
 
 Use focused branches and pull requests for substantive changes. Keep unrelated utilities out of the same change unless the change is intentionally repository-wide.
 
+Open standalone pull requests ready for review by default. Keep a PR in draft only for a specific documented reason (for example, a dependency on an unmerged PR). Once the reason is resolved, mark it ready, review and fix actionable findings, and merge when clean if authorized.
+
 ## Coding craft reference
 
 For implementation, repair, refactoring, and review, read

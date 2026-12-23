@@ -132,17 +132,45 @@ function ConvertTo-DroidRunName {
     return $text
 }
 
-function Get-DroidRunProjectNames {
-    # Path -> display name, read from project-names.json ({ "names": { path: name } }).
+function Get-DroidRunProjectNameData {
+    # Explicit overrides and persisted automatic names are separate; old files
+    # with just "names" keep their previous meaning.
     param([Parameter(Mandatory = $true)][string]$NamesPath)
-    $names = @{}
-    if (-not (Test-Path -LiteralPath $NamesPath -PathType Leaf)) { return $names }
-    try { $json = Get-Content -LiteralPath $NamesPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $names }
-    if ($null -eq $json -or $json -isnot [pscustomobject] -or $null -eq $json.names) { return $names }
-    foreach ($property in $json.names.PSObject.Properties) {
-        $value = ConvertTo-DroidRunName -Name "$($property.Value)"
-        if ($value) { $names[$property.Name.ToLowerInvariant()] = $value }
+    $data = @{ Names = @{}; Defaults = @{} }
+    if (-not (Test-Path -LiteralPath $NamesPath -PathType Leaf)) { return $data }
+    try { $json = Get-Content -LiteralPath $NamesPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $data }
+    if ($null -eq $json -or $json -isnot [pscustomobject]) { return $data }
+    foreach ($kind in @('Names', 'Defaults')) {
+        $section = $json.($kind.ToLowerInvariant())
+        if ($null -eq $section -or $section -isnot [pscustomobject]) { continue }
+        foreach ($property in $section.PSObject.Properties) {
+            $value = ConvertTo-DroidRunName -Name "$($property.Value)"
+            if ($value) { $data[$kind][$property.Name.ToLowerInvariant()] = $value }
+        }
     }
+    return $data
+}
+
+function Save-DroidRunProjectNameData {
+    param([hashtable]$Data, [string]$NamesPath)
+    $json = [ordered]@{}
+    foreach ($kind in @('Names', 'Defaults')) {
+        $ordered = [ordered]@{}
+        foreach ($entry in ($Data[$kind].GetEnumerator() | Sort-Object Name)) { $ordered[$entry.Name] = $entry.Value }
+        $json[$kind.ToLowerInvariant()] = [pscustomobject]$ordered
+    }
+    $parent = Split-Path -Parent $NamesPath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    $temp = "$NamesPath.tmp"
+    [pscustomobject]$json | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $temp -Encoding UTF8
+    Move-Item -LiteralPath $temp -Destination $NamesPath -Force
+}
+
+function Get-DroidRunProjectNames {
+    param([Parameter(Mandatory = $true)][string]$NamesPath)
+    $data = Get-DroidRunProjectNameData -NamesPath $NamesPath
+    $names = $data.Defaults.Clone()
+    foreach ($entry in $data.Names.GetEnumerator()) { $names[$entry.Key] = $entry.Value }
     return $names
 }
 
@@ -161,29 +189,86 @@ function Get-DroidRunProjectName {
     return Split-Path -Leaf $Path
 }
 
+function Get-DroidRunRepositoryName {
+    # Local Git commands only, no network or shell evaluation. A checkout that
+    # has been renamed still uses the repository name from its origin.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $folder = Split-Path -Leaf $Path
+    if (-not $git) { return $folder }
+    try {
+        $top = @(& $git.Source -C $Path rev-parse --show-toplevel 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $top.Count -ne 1 -or -not $top[0]) { return $folder }
+    } catch { return $folder }
+    $rootName = Split-Path -Leaf ([string]$top[0])
+    try {
+        $origin = @(& $git.Source -C $Path remote get-url origin 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $origin.Count -eq 1 -and $origin[0]) {
+            $base = ([string]$origin[0]).TrimEnd('/', '\').Replace('\', '/') -split '[/:]'
+            $leaf = $base[-1] -replace '(?i)\.git$', ''
+            $leaf = ConvertTo-DroidRunName -Name $leaf
+            if ($leaf) { return $leaf }
+        }
+    } catch { }
+    if ($rootName) { return $rootName }
+    return $folder
+}
+
+function Initialize-DroidRunProjectNames {
+    # Resolve names at add time only. Existing names and reserved defaults are
+    # never renumbered, even if another project is subsequently removed.
+    param([string[]]$Paths, [string[]]$Existing = @(), [string]$NamesPath)
+    $data = Get-DroidRunProjectNameData -NamesPath $NamesPath
+    $used = @{}
+    foreach ($entry in @($data.Names.Values) + @($data.Defaults.Values)) { $used[[string]$entry] = $true }
+    foreach ($path in $Existing) {
+        $used[(Get-DroidRunProjectName -Path $path -NamesPath $NamesPath)] = $true
+    }
+    $changed = $false
+    foreach ($path in $Paths) {
+        $key = $path.ToLowerInvariant()
+        if ($data.Defaults.ContainsKey($key) -or $data.Names.ContainsKey($key)) { continue }
+        $base = ConvertTo-DroidRunName -Name (Get-DroidRunRepositoryName -Path $path)
+        if (-not $base) { $base = 'Project' }
+        $name = $base
+        $number = 2
+        while ($used.ContainsKey($name)) {
+            $suffix = " $number"
+            $prefix = $base.Substring(0, [Math]::Min($base.Length, $script:DroidRunNameLimit - $suffix.Length)).TrimEnd()
+            $name = "$prefix$suffix"
+            $number++
+        }
+        $data.Defaults[$key] = $name
+        $used[$name] = $true
+        $changed = $true
+    }
+    if ($changed) { Save-DroidRunProjectNameData -Data $data -NamesPath $NamesPath }
+}
+
+function Get-DroidRunDefaultProjectName {
+    param([string]$Path, [string]$NamesPath)
+    $data = Get-DroidRunProjectNameData -NamesPath $NamesPath
+    $key = $Path.ToLowerInvariant()
+    if ($data.Defaults.ContainsKey($key)) { return $data.Defaults[$key] }
+    return Split-Path -Leaf $Path
+}
+
 function Set-DroidRunProjectName {
-    # Saves a display name; an empty name or the folder name removes the override.
-    # Returns the name that will be shown.
+    # Empty or automatic name removes only the override; it cannot discard the
+    # persisted repository-derived name or its uniqueness suffix.
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [AllowEmptyString()][string]$Name,
         [Parameter(Mandatory = $true)][string]$NamesPath
     )
     $value = ConvertTo-DroidRunName -Name $Name
-    $folderName = Split-Path -Leaf $Path
-    $names = Get-DroidRunProjectNames -NamesPath $NamesPath
+    $defaultName = Get-DroidRunDefaultProjectName -Path $Path -NamesPath $NamesPath
+    $data = Get-DroidRunProjectNameData -NamesPath $NamesPath
     $key = $Path.ToLowerInvariant()
-    if (-not $value -or $value -ceq $folderName) { $names.Remove($key) } else { $names[$key] = $value }
-
-    $ordered = [ordered]@{}
-    foreach ($entry in ($names.GetEnumerator() | Sort-Object Name)) { $ordered[$entry.Name] = $entry.Value }
-    $parent = Split-Path -Parent $NamesPath
-    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-    $temp = "$NamesPath.tmp"
-    [pscustomobject]@{ names = [pscustomobject]$ordered } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $temp -Encoding UTF8
-    Move-Item -LiteralPath $temp -Destination $NamesPath -Force
+    if (-not $value -or $value -ceq $defaultName) { $data.Names.Remove($key) } else { $data.Names[$key] = $value }
+    Save-DroidRunProjectNameData -Data $data -NamesPath $NamesPath
     if ($value) { return $value }
-    return $folderName
+    return $defaultName
 }
 
 function Get-DroidRunRefreshTargets {

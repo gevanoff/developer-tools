@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -149,11 +150,79 @@ def clean_name(name: str) -> str:
     return text[:NAME_LIMIT].rstrip()
 
 
-def load_names() -> dict[str, str]:
+def _load_name_data() -> tuple[dict[str, str], dict[str, str]]:
+    """Read explicit overrides and assigned defaults; accept the legacy flat map."""
     data = core.load_json(names_path(), {})
-    if not isinstance(data, dict):
-        return {}
-    return {str(k): clean_name(str(v)) for k, v in data.items() if clean_name(str(v))}
+
+    def clean_map(values) -> dict[str, str]:
+        if not isinstance(values, dict):
+            return {}
+        return {k: clean_name(v) for k, v in values.items()
+                if isinstance(v, str) and clean_name(v)}
+
+    if isinstance(data, dict) and ("names" in data or "defaults" in data):
+        return clean_map(data.get("names")), clean_map(data.get("defaults"))
+    return clean_map(data), {}
+
+
+def _save_name_data(names: dict[str, str], defaults: dict[str, str]) -> None:
+    core.save_json(names_path(), {"names": names, "defaults": defaults})
+
+
+def load_names() -> dict[str, str]:
+    names, defaults = _load_name_data()
+    return {**defaults, **names}
+
+
+def repository_name(project: str) -> str:
+    """Use local Git metadata only; never fetch or evaluate a remote URL."""
+    folder = Path(project).name
+
+    def git(*args: str) -> str:
+        try:
+            result = subprocess.run(["git", "-C", project, *args], capture_output=True,
+                                    text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            return ""
+        lines = result.stdout.splitlines()
+        return lines[0] if result.returncode == 0 and len(lines) == 1 else ""
+
+    top = git("rev-parse", "--show-toplevel")
+    if not top:
+        return folder
+    origin = git("remote", "get-url", "origin")
+    if origin:
+        leaf = re.split(r"[/:]", origin.replace(chr(92), "/").rstrip("/"))[-1]
+        name = clean_name(re.sub(r"(?i)\.git$", "", leaf))
+        if name:
+            return name
+    return Path(top).name or folder
+
+
+def initialize_names(paths: Iterable[str], existing: Iterable[str]) -> None:
+    """Allocate new-project names in picker order, without renaming existing projects."""
+    names, defaults = _load_name_data()
+    existing = {str(Path(p).expanduser().resolve()) for p in existing}
+    used = {v.casefold() for v in (*names.values(), *defaults.values())}
+    used.update((names.get(p) or defaults.get(p) or Path(p).name).casefold()
+                for p in existing)
+    changed = False
+    for path in paths:
+        key = str(Path(path).expanduser().resolve())
+        if key in existing or key in names or key in defaults:
+            continue
+        base = clean_name(repository_name(key)) or "Project"
+        name = base
+        number = 2
+        while name.casefold() in used:
+            suffix = f" {number}"
+            name = base[:NAME_LIMIT - len(suffix)].rstrip() + suffix
+            number += 1
+        defaults[key] = name
+        used.add(name.casefold())
+        changed = True
+    if changed:
+        _save_name_data(names, defaults)
 
 
 def display_name(project: str, names: dict[str, str] | None = None) -> str:
@@ -161,20 +230,24 @@ def display_name(project: str, names: dict[str, str] | None = None) -> str:
     return (names if names is not None else load_names()).get(key) or Path(key).name
 
 
-def set_name(project: str, name: str) -> str:
-    """Save a display name; an empty name (or the folder name) removes the override.
+def default_name(project: str) -> str:
+    key = str(Path(project).expanduser().resolve())
+    _, defaults = _load_name_data()
+    return defaults.get(key) or Path(key).name
 
-    Returns the name that will be shown.
-    """
+
+def set_name(project: str, name: str) -> str:
+    """Set an override; an empty or automatic name restores the assigned default."""
     key = str(Path(project).expanduser().resolve())
     value = clean_name(name)
-    data = load_names()
-    if not value or value == Path(key).name:
-        data.pop(key, None)
+    names, defaults = _load_name_data()
+    automatic = defaults.get(key) or Path(key).name
+    if not value or value == automatic:
+        names.pop(key, None)
     else:
-        data[key] = value
-    core.save_json(names_path(), data)
-    return value or Path(key).name
+        names[key] = value
+    _save_name_data(names, defaults)
+    return value or automatic
 
 
 # ----- refresh scope -----------------------------------------------------------------

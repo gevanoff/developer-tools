@@ -76,6 +76,41 @@ try {
     Set-Content -LiteralPath $namesPath -Value '[1, 2]'
     Assert-True ((Get-DroidRunProjectName -Path $project -NamesPath $namesPath) -eq 'chess app') 'A corrupt names file was not ignored.'
 
+    # Repository identity must not depend on the nested build-root folder or
+    # the checkout's local directory name. An origin query is local only.
+    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($git) {
+        & $git.Source -C $repo init -q
+        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize naming fixture.' }
+        & $git.Source -C $repo remote add origin 'git@example.invalid:owner/repository-name.git'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not set naming fixture origin.' }
+        $first = Join-Path $repo 'android app'
+        $second = Join-Path $repo "games${sep}space"
+        $third = Join-Path $repo "tools${sep}flutter"
+        $legacy = Join-Path $root 'repository-name'
+        New-Item -ItemType Directory -Path $legacy | Out-Null
+        $repositoryNames = Join-Path $root 'state\repo-names.json'.Replace('\', $sep)
+        Initialize-DroidRunProjectNames -Paths @($first, $second) -Existing @($legacy) -NamesPath $repositoryNames
+        Assert-True ((Get-DroidRunProjectName -Path $first -NamesPath $repositoryNames) -eq 'repository-name 2') 'Origin-derived name did not avoid an existing folder-name collision.'
+        Assert-True ((Get-DroidRunProjectName -Path $second -NamesPath $repositoryNames) -eq 'repository-name 3') 'Multiple build roots did not receive deterministic suffixes.'
+        [void](Set-DroidRunProjectName -Path $first -Name 'My Phone Project' -NamesPath $repositoryNames)
+        Initialize-DroidRunProjectNames -Paths @($first, $third) -Existing @($legacy, $first, $second) -NamesPath $repositoryNames
+        Assert-True ((Get-DroidRunProjectName -Path $first -NamesPath $repositoryNames) -eq 'My Phone Project') 'Re-adding a build overwrote its explicit name.'
+        Assert-True ((Get-DroidRunProjectName -Path $third -NamesPath $repositoryNames) -eq 'repository-name 4') 'A renamed project stopped reserving its original automatic name.'
+        Assert-True ((Set-DroidRunProjectName -Path $first -Name '' -NamesPath $repositoryNames) -eq 'repository-name 2') 'Clearing an explicit name lost the persisted repository default.'
+        Assert-True ((Get-DroidRunProjectName -Path $legacy -NamesPath $repositoryNames) -eq 'repository-name') 'An existing unnamed project was renamed unexpectedly.'
+        & $git.Source -C $repo remote remove origin
+        Assert-True ((Get-DroidRunRepositoryName -Path $second) -eq 'my repo') 'Git repository without origin did not use its top-level directory.'
+        Assert-True ((Get-DroidRunRepositoryName -Path $godotOnly) -eq 'bare godot') 'Non-Git project did not use its folder.'
+
+        $longOrigin = 'x' * 100
+        & $git.Source -C $repo remote add origin "https://example.invalid/owner/$longOrigin.git"
+        $longNames = Join-Path $root 'long-names.json'
+        Initialize-DroidRunProjectNames -Paths @($first, $second) -NamesPath $longNames
+        $longSecond = Get-DroidRunProjectName -Path $second -NamesPath $longNames
+        Assert-True ($longSecond.Length -eq 80 -and $longSecond.EndsWith(' 2')) 'A long repository name lost its suffix or exceeded the name limit.'
+    } else { Write-Host 'SKIP: Git unavailable for repository naming fixture.' }
+
     $all = @('C:\a', 'C:\b', 'C:\c')
     Assert-True ((@(Get-DroidRunRefreshTargets -Projects $all -Selected @()) -join '|') -eq ($all -join '|')) 'No selection did not refresh every project.'
     Assert-True ((@(Get-DroidRunRefreshTargets -Projects $all -Selected @('c:\C', 'C:\a')) -join '|') -eq 'C:\a|C:\c') 'Selected projects were not refreshed in list order.'
