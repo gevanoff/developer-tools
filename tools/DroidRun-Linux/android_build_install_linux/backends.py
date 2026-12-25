@@ -5,6 +5,9 @@ import json
 import os
 import re
 import shutil
+import signal
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -163,6 +166,65 @@ def select_plan(project: str) -> BuildPlan:
     return plan_for_root(roots[0])
 
 
+GODOT_VERSION_TIMEOUT = 5
+_GODOT_VERSION = re.compile(r"^(\d+)\.\d+(?:\.\d+)?(?:[.+-][A-Za-z0-9._+-]+)?$")
+
+
+def _godot_version(executable: str, root: Path) -> str:
+    """Probe only the editor's version, not its project/export command."""
+    with tempfile.TemporaryFile() as output:
+        try:
+            process = subprocess.Popen([executable, "--version"], cwd=root, stdin=subprocess.DEVNULL,
+                                       stdout=output, stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                status = process.wait(timeout=GODOT_VERSION_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=GODOT_VERSION_TIMEOUT)
+                raise BackendError("Godot --version timed out.")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BackendError("Could not complete Godot --version probe.") from exc
+        if status:
+            raise BackendError(f"Godot --version exited with code {status}.")
+        output.seek(0)
+        raw = output.read(4097)
+        try:
+            version = raw.decode("utf-8").strip()
+        except UnicodeError:
+            version = ""
+        match = _GODOT_VERSION.fullmatch(version)
+        if not match or len(raw) > 4096:
+            raise BackendError("Godot --version returned an unrecognized response.")
+        if match.group(1) != "4":
+            raise BackendError(f"Godot 4 required; found major version {match.group(1)}.")
+        return version
+
+
+def _resolve_executable(executable: str, root: Path, *, preserve_alias: bool = False) -> str:
+    if "/" in executable or (root / executable).is_file():
+        return os.path.abspath(root / executable) if preserve_alias else str((root / executable).resolve())
+    found = shutil.which(executable) or ""
+    return os.path.abspath(found) if preserve_alias and found else found
+
+
+def _godot_candidates() -> list[str]:
+    # Keep name precedence, but try later PATH entries if the first named
+    # executable is the wrong major. Preserve launcher aliases: a symlinked
+    # dispatcher can use argv[0] to select the correct editor.
+    candidates = []
+    for name in ("godot4", "godot"):
+        for directory in os.get_exec_path():
+            executable = shutil.which(name, path=directory)
+            if executable:
+                executable = os.path.abspath(executable)
+                if executable not in candidates:
+                    candidates.append(executable)
+    return candidates
+
+
 def command(plan: BuildPlan, gradle_task: str) -> list[str]:
     if plan.backend == "gradle":
         if plan.executable:  # no wrapper: the installed Gradle chosen by plan_for_root
@@ -171,18 +233,31 @@ def command(plan: BuildPlan, gradle_task: str) -> list[str]:
         if not os.access(wrapper, os.X_OK):
             raise BackendError(f"Gradle wrapper is not executable: {wrapper}")
         return [str(wrapper), gradle_task, "--stacktrace"]
-    executable = plan.executable
-    if not executable:
-        executable = shutil.which("godot4") or shutil.which("godot") or ""
-    elif "/" in executable or (plan.root / executable).is_file():
-        executable = str((plan.root / executable).resolve())
-    else:
-        executable = shutil.which(executable) or ""
+    if plan.backend == "godot":
+        if plan.executable:
+            executable = _resolve_executable(plan.executable, plan.root, preserve_alias=True)
+            if not executable or not os.access(executable, os.X_OK):
+                raise BackendError("Configured Godot executable not found or not executable.")
+            try:
+                _godot_version(executable, plan.root)
+            except BackendError as exc:
+                raise BackendError(f"Configured Godot executable {executable}: {exc} Set executable to Godot 4.") from exc
+            return [executable, *plan.arguments]
+        failures = []
+        for executable in _godot_candidates():
+            try:
+                _godot_version(executable, plan.root)
+                return [executable, *plan.arguments]
+            except BackendError as exc:
+                failures.append(f"{executable}: {exc}")
+        detail = " ".join(failures[:5])
+        raise BackendError("No usable Godot 4 editor found on PATH. Configure executable in "
+                           "android-build-install.json. " + detail)
+    executable = _resolve_executable(plan.executable, plan.root) if plan.executable else ""
     if not executable or not os.access(executable, os.X_OK):
         raise BackendError("Build executable not found or not executable. Configure executable in "
                            "android-build-install.json; Godot needs the Godot 4 editor binary.")
     return [executable, *plan.arguments]
-
 
 # ----- Gradle download-cache recovery -------------------------------------------------
 # A Gradle daemon or a reused configuration-cache entry can still point at library files

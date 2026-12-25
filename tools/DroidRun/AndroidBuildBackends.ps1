@@ -142,29 +142,104 @@ function Get-AndroidBuildPlan {
     return [pscustomobject]@{ Root = $Root; Backend = $backend; Executable = $executable; Arguments = $arguments; Apk = $apk }
 }
 
+function Get-GodotVersion {
+    param([string]$Executable, [string]$Root, [int]$TimeoutMilliseconds = 5000)
+    $process = New-Object System.Diagnostics.Process
+    try {
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $Executable
+        $info.Arguments = '--version'
+        # Batch wrappers are supported on Windows; pass the path through a
+        # single environment expansion with delayed expansion disabled.
+        if ([IO.Path]::GetExtension($Executable) -iin @('.bat', '.cmd')) {
+            $info.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+            $info.Arguments = '/d /v:off /s /c ""%DROIDRUN_GODOT_PROBE%" --version"'
+            $info.EnvironmentVariables['DROIDRUN_GODOT_PROBE'] = $Executable
+        }
+        $info.WorkingDirectory = $Root
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.RedirectStandardInput = $true
+        $process.StartInfo = $info
+        if (-not $process.Start()) { throw 'Could not start Godot --version.' }
+        $process.StandardInput.Close()
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($TimeoutMilliseconds)) {
+            # Kill the exact probe tree, including a launched console editor.
+            $killer = New-Object System.Diagnostics.Process
+            try {
+                $killInfo = New-Object System.Diagnostics.ProcessStartInfo
+                $killInfo.FileName = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+                $killInfo.Arguments = "/PID $($process.Id) /T /F"
+                $killInfo.UseShellExecute = $false
+                $killInfo.CreateNoWindow = $true
+                $killer.StartInfo = $killInfo
+                if ($killer.Start() -and -not $killer.WaitForExit(2000)) { $killer.Kill() }
+            } catch { }
+            finally { $killer.Dispose() }
+            if (-not $process.HasExited) { try { $process.Kill() } catch { } }
+            throw 'Godot --version timed out.'
+        }
+        if (-not $output.Wait(500) -or -not $errors.Wait(500)) { throw 'Godot --version output did not close.' }
+        if ($process.ExitCode -ne 0) { throw "Godot --version exited with code $($process.ExitCode)." }
+        $version = $output.Result.Trim()
+        if ($version.Length -gt 4096 -or $version -cnotmatch '^(\d+)\.\d+(?:\.\d+)?(?:[.+-][A-Za-z0-9._+-]+)?$') {
+            throw 'Godot --version returned an unrecognized response.'
+        }
+        if ($matches[1] -cne '4') { throw "Godot 4 required; found major version $($matches[1])." }
+        return $version
+    }
+    finally { $process.Dispose() }
+}
+
+function Resolve-AndroidExecutable {
+    param([string]$Executable, [string]$Root)
+    if ($Executable.Contains('/') -or $Executable.Contains('\') -or (Test-Path -LiteralPath (Join-Path $Root $Executable) -PathType Leaf)) {
+        if (-not [IO.Path]::IsPathRooted($Executable)) { $Executable = Join-Path $Root $Executable }
+        $Executable = [IO.Path]::GetFullPath($Executable)
+        if (Test-Path -LiteralPath $Executable -PathType Leaf) { return $Executable }
+        return ''
+    }
+    $command = Get-Command $Executable -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { return [string]$command.Source }
+    return ''
+}
+
 function Resolve-AndroidBuildCommand {
     param($Plan, [string]$GradleTask)
     if ($Plan.Backend -eq 'gradle') {
-        # No wrapper: the installed Gradle that Get-AndroidBuildPlan chose.
         $gradle = if ($Plan.Executable) { $Plan.Executable } else { Join-Path $Plan.Root 'gradlew.bat' }
         return [pscustomobject]@{ Executable = $gradle; Arguments = @($GradleTask, '--stacktrace') }
     }
-    $executable = $Plan.Executable
-    if (-not $executable) {
-        foreach ($name in @('godot4.exe', 'godot.exe', 'godot')) {
-            $command = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue
-            if ($command) { $executable = $command.Source; break }
+    if ($Plan.Backend -eq 'godot') {
+        if ($Plan.Executable) {
+            $executable = Resolve-AndroidExecutable -Executable $Plan.Executable -Root $Plan.Root
+            if (-not $executable) { throw 'Configured Godot executable not found.' }
+            try { Get-GodotVersion -Executable $executable -Root $Plan.Root | Out-Null }
+            catch { throw "Configured Godot executable ${executable}: $($_.Exception.Message) Set executable to Godot 4." }
+            return [pscustomobject]@{ Executable = $executable; Arguments = @($Plan.Arguments) }
         }
+        $seen = @{}
+        $failures = @()
+        foreach ($name in @('godot4.exe', 'godot.exe', 'godot')) {
+            foreach ($command in @(Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue)) {
+                $executable = $command.Source
+                if ($seen.ContainsKey($executable)) { continue }
+                $seen[$executable] = $true
+                try {
+                    Get-GodotVersion -Executable $executable -Root $Plan.Root | Out-Null
+                    return [pscustomobject]@{ Executable = $executable; Arguments = @($Plan.Arguments) }
+                }
+                catch { $failures += "${executable}: $($_.Exception.Message)" }
+            }
+        }
+        $detail = (@($failures | Select-Object -First 5) -join ' ')
+        throw "No usable Godot 4 editor found on PATH. Configure executable in android-build-install.json (prefer the console executable on Windows). $detail"
     }
-    elseif ($executable.Contains('/') -or $executable.Contains('\') -or (Test-Path -LiteralPath (Join-Path $Plan.Root $executable) -PathType Leaf)) {
-        if (-not [IO.Path]::IsPathRooted($executable)) { $executable = Join-Path $Plan.Root $executable }
-        $executable = [IO.Path]::GetFullPath($executable)
-        if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) { $executable = '' }
-    }
-    else {
-        $command = Get-Command $executable -CommandType Application -ErrorAction SilentlyContinue
-        $executable = if ($command) { $command.Source } else { '' }
-    }
+    $executable = if ($Plan.Executable) { Resolve-AndroidExecutable -Executable $Plan.Executable -Root $Plan.Root } else { '' }
     if (-not $executable) { throw 'Build executable not found. Configure executable in android-build-install.json; Godot needs the Godot 4 editor binary (prefer the console executable on Windows).' }
     if ([IO.Path]::GetExtension($executable) -ieq '.ps1') { throw 'Use powershell.exe as executable and pass the .ps1 script in arguments so its exit status is explicit.' }
     return [pscustomobject]@{ Executable = $executable; Arguments = @($Plan.Arguments) }

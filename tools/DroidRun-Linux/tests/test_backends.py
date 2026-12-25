@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -122,6 +123,9 @@ Path('output dir/test.apk').write_bytes(b'new apk')
         self.godot()
         exe = self.executable("fake godot", """import sys
 from pathlib import Path
+if sys.argv[1:] == ['--version']:
+    print('4.7.2.stable.official.abc123')
+    sys.exit(0)
 assert sys.argv[1:3] == ['--headless', '--path']
 assert sys.argv[4:6] == ['--export-debug', 'Android Debug']
 assert sys.argv[3] == str(Path.cwd())
@@ -156,11 +160,69 @@ Path(sys.argv[6]).write_bytes(b'godot apk')
         apk.unlink()
         self.assertEqual(status(), "No APK")
 
+    def version_executable(self, directory, name, version):
+        directory.mkdir(exist_ok=True)
+        path = directory / name
+        path.write_text(f"#!{sys.executable}\nimport sys\nassert sys.argv[1:] == ['--version']\nprint({version!r})\n")
+        path.chmod(0o755)
+        return str(path)
+
     def test_godot4_precedes_generic_godot_on_path(self):
         self.godot()
+        first = self.root / "first"
+        second = self.root / "second"
+        v4 = self.version_executable(first, "godot4", "4.7.2.stable.official.abc")
+        self.version_executable(second, "godot", "4.5.stable")
+        with mock.patch.dict(os.environ, PATH=os.pathsep.join([str(second), str(first)])):
+            self.assertEqual(backends.command(backends.select_plan(str(self.root)), "ignored")[0], v4)
+
+    def test_generic_wrong_major_is_rejected_and_later_valid_candidate_used(self):
+        self.godot()
+        first = self.root / "first"
+        second = self.root / "second with spaces"
+        self.version_executable(first, "godot", "3.6.stable")
+        self.version_executable(first, "godot4", "3.5.stable")
         plan = backends.select_plan(str(self.root))
-        with mock.patch.object(backends.shutil, "which", side_effect=lambda name: "/bin/true" if name == "godot4" else "/bin/false"):
-            self.assertEqual(backends.command(plan, "ignored")[0], "/bin/true")
+        with mock.patch.dict(os.environ, PATH=str(first)):
+            with self.assertRaisesRegex(backends.BackendError, "Godot 4 required; found major version 3"):
+                backends.command(plan, "ignored")
+        valid = self.version_executable(second, "godot", "4.7.2.stable.official.abc")
+        with mock.patch.dict(os.environ, PATH=os.pathsep.join([str(first), str(second)])):
+            self.assertEqual(backends.command(plan, "ignored")[0], valid)
+
+    def test_symlink_launcher_preserves_invocation_name_for_probe_and_export(self):
+        self.godot()
+        dispatch = self.root / "dispatcher"
+        dispatch.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                            "assert Path(sys.argv[0]).name == 'godot4'\n"
+                            "assert sys.argv[1:] == ['--version']\nprint('4.7.2.stable')\n")
+        dispatch.chmod(0o755)
+        alias = self.root / "godot4"
+        alias.symlink_to(dispatch)
+        with mock.patch.dict(os.environ, PATH=str(self.root)):
+            plan = backends.select_plan(str(self.root))
+            self.assertEqual(backends.command(plan, "ignored")[0], str(alias))
+        self.config(backend="godot", executable=str(alias))
+        self.assertEqual(backends.command(backends.select_plan(str(self.root)), "ignored")[0], str(alias))
+
+    def test_explicit_godot_invalid_version_never_falls_back(self):
+        self.godot()
+        exe = self.version_executable(self.root, "wrong explicit", "3.5.stable")
+        self.version_executable(self.root, "godot4", "4.5.stable")
+        self.config(backend="godot", executable=exe)
+        with mock.patch.dict(os.environ, PATH=str(self.root)):
+            with self.assertRaisesRegex(backends.BackendError, "Configured Godot.*major version 3"):
+                backends.command(backends.select_plan(str(self.root)), "ignored")
+
+    def test_godot_probe_timeout_and_malformed_response(self):
+        self.godot()
+        for body, expected in [("print('invalid')", "unrecognized"),
+                               ("import time; time.sleep(30)", "timed out")]:
+            exe = self.executable("bad version", body)
+            self.config(backend="godot", executable=exe)
+            with mock.patch.object(backends, "GODOT_VERSION_TIMEOUT", 0.3):
+                with self.assertRaisesRegex(backends.BackendError, expected):
+                    backends.command(backends.select_plan(str(self.root)), "ignored")
 
     def test_failed_missing_and_unchanged_outputs_never_install_or_touch_old_apk(self):
         apk = self.root / "old.apk"
