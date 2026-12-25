@@ -16,6 +16,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'AndroidBuildBackends.ps1')
+. (Join-Path $PSScriptRoot 'AndroidSigningPreflight.ps1')
 Add-Type -AssemblyName System.Windows.Forms
 
 function Show-Error {
@@ -467,6 +468,7 @@ try {
     Assert-AndroidBackendApkPreference -Plan $plan -ProjectRoot $Project -Preferred $PreferredApk
     }
 
+    $expectedPin = Get-AndroidSigningPin -ProjectRoot $Project -GradleRoot $gradleRoot
     $needsDevice = (-not $SkipInstall) -or $AutoLaunch
     $adb = $null
     $device = $null
@@ -480,7 +482,7 @@ try {
     }
 
     $java = '(not needed)'
-    if (-not $SkipBuild -and ($plan.Backend -eq 'gradle' -or $JavaHome)) {
+    if ((-not $SkipBuild -and ($plan.Backend -eq 'gradle' -or $JavaHome)) -or ($expectedPin -and $JavaHome)) {
         $java = Resolve-Java -OverrideJavaHome $JavaHome
     }
 
@@ -583,6 +585,32 @@ try {
             Resolve-Apk -Candidates $apkCandidates -Preferred $PreferredApk -ProjectRoot $Project -GradleRoot $gradleRoot
         }
     }
+
+    $pin = Get-AndroidSigningPin -ProjectRoot $Project -GradleRoot $gradleRoot
+    if (($null -eq $pin) -ne ($null -eq $expectedPin) -or
+        ($pin -and ($pin.Package -cne $expectedPin.Package -or $pin.Signer -cne $expectedPin.Signer))) {
+        throw 'Signing pin changed during build; refusing APK delivery.'
+    }
+    if ($null -ne $pin) {
+        $checkedApk = if ($null -ne $apk) { $apk } else {
+            Resolve-DeterministicApk -Candidates $apkCandidates -Preferred $PreferredApk -ProjectRoot $Project
+        }
+        if ($null -eq $checkedApk) { throw 'Pinned project requires a deterministic APK selection.' }
+        $inspector = Resolve-ApkInspector -GradleRoot $gradleRoot
+        $signer = $null
+        foreach ($root in @(Get-SdkRoots -GradleRoot $gradleRoot)) {
+            $buildTools = Join-Path $root 'build-tools'
+            if (-not (Test-Path -LiteralPath $buildTools -PathType Container)) { continue }
+            foreach ($directory in @(Get-ChildItem -LiteralPath $buildTools -Directory | Sort-Object Name -Descending)) {
+                $candidateSigner = Join-Path $directory.FullName 'apksigner.bat'
+                if (Test-Path -LiteralPath $candidateSigner -PathType Leaf) { $signer = $candidateSigner; break }
+            }
+            if ($signer) { break }
+        }
+        if (-not $inspector -or -not $signer) { throw 'Pinned APK requires Android SDK aapt/aapt2 and apksigner.' }
+        $serial = if ($null -ne $device) { $device.Serial } else { '' }
+        Write-Host (Invoke-AndroidSigningPreflight -Apk $checkedApk.FullName -Pin $pin -Inspector $inspector.Path -Signer $signer -Adb $adb -Serial $serial)
+    } else { Write-Host 'Signing pin not configured; no signer continuity claimed.' }
 
     # A successful Gradle invocation validates an unchanged UP-TO-DATE APK as
     # well as a newly written one. Mark only the deterministically selected

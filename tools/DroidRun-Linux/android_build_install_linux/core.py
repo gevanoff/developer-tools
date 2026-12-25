@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import backends
+from . import backends, signing
 
 APP_NAME = "android-build-install"
 SKIP_DIRS = {".git", ".gradle", ".godot", ".import", ".idea", "build", "node_modules", "out", ".venv", "venv"}
@@ -628,6 +628,10 @@ def build_install(project: str, *, sync: bool = False, force_build: bool = True,
     # Git pull may change the build contract or project layout.
     plan = backends.select_plan(project)
     gradle_root = plan.root
+    try:
+        expected_pin = signing.load_pin(Path(project), gradle_root)
+    except signing.SigningError as exc:
+        raise ToolError(str(exc)) from exc
     build, _ = build_status(project, gradle_root, pref)
     built = force_build or build in {"Stale", "No APK", "Preferred missing", "Ambiguous"}
     if built:
@@ -655,10 +659,27 @@ def build_install(project: str, *, sync: bool = False, force_build: bool = True,
     apk = deterministic_apk(project, gradle_root, pref)
     if apk is None:
         raise ToolError("A deterministic APK could not be selected. Configure Preferred APK in Settings.")
+    try:
+        pin = signing.load_pin(Path(project), gradle_root)
+        if pin != expected_pin:
+            raise signing.SigningError("Signing pin changed during build; refusing APK delivery.")
+        if pin:
+            inspector = resolve_aapt(gradle_root)
+            signer = next((str(p) for root in sdk_roots(gradle_root)
+                           for p in sorted((root / "build-tools").glob("*/apksigner"), reverse=True)
+                           if p.is_file() and os.access(p, os.X_OK)), None)
+            if not inspector or not signer:
+                raise signing.SigningError("Pinned APK requires Android SDK aapt/aapt2 and apksigner.")
+            emit(signing.preflight(apk, pin, inspector[0], signer,
+                                   lambda argv: run(argv, env=java_env(pref) if pref.java_home else None,
+                                                    controller=controller), adb, device.serial))
+        else:
+            emit("Signing pin not configured; no signer continuity claimed.")
+    except signing.SigningError as exc:
+        raise ToolError(str(exc)) from exc
     if built:
         os.utime(apk, None)
         emit(f"Build freshness validated: {apk}")
-
     package = package_id(apk, gradle_root)
     install_needed = True
     if sync and package:
