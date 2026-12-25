@@ -25,7 +25,12 @@ No commands run during discovery, status refresh, or device scanning.
 4. Add that project folder to the dashboard. Put `godot`/`godot4` on PATH, or set
    the editor executable using **Settings → Godot / custom build**. Windows
    users should prefer the editor's `_console.exe` executable for complete logs.
-5. Use **Build & Install**. If multiple Android presets exist, configure `preset`
+5. Use **Build & Install**. Before an export, DroidRun probes the selected editor
+   with a five-second `--version` check and requires major version 4. PATH
+   discovery skips wrong-major, malformed or unresponsive candidates and tries
+   later candidates; a configured executable is authoritative and fails with a
+   diagnostic instead of silently falling back. No version probe runs for
+   Gradle, custom builders, or routine discovery/status refresh. If multiple Android presets exist, configure `preset`
    with the exact name. The helper never guesses between presets.
 
 The helper invokes the editor with `--headless --path <root> --export-debug

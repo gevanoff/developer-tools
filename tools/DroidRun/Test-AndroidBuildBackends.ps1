@@ -127,8 +127,36 @@ platform="Android"
         Remove-Item -LiteralPath $apk
         Assert-Fails { & $invoke -Project $custom -SkipInstall -NoUi -NoProcessExit } 'did not produce'
 
+        # Probe physical synthetic executables, preserve quoted executable paths
+        # and argument vectors, and ensure an invalid explicit override cannot fall back.
+        $firstGodot = Join-Path $testRoot 'first Godot'
+        $secondGodot = Join-Path $testRoot 'second Godot with spaces'
+        [IO.Directory]::CreateDirectory($firstGodot) | Out-Null
+        [IO.Directory]::CreateDirectory($secondGodot) | Out-Null
+        $v3 = Join-Path $firstGodot 'godot.bat'
+        $v4 = Join-Path $secondGodot 'godot.bat'
+        Set-Content -LiteralPath $v3 -Encoding ASCII -Value @('@echo off', 'if not "%~1"=="--version" exit /b 8', 'echo 3.6.stable', 'exit /b 0')
+        Set-Content -LiteralPath $v4 -Encoding ASCII -Value @('@echo off', 'if not "%~1"=="--version" exit /b 8', 'echo 4.7.2.stable.official.abc123', 'exit /b 0')
+        $originalPath = $env:PATH
+        try {
+            $env:PATH = $firstGodot
+            $autoPlan = Get-AndroidBuildPlan -Root $godot
+            Assert-Fails { Resolve-AndroidBuildCommand -Plan $autoPlan -GradleTask 'unused' } 'major version 3'
+            $env:PATH = "$firstGodot;$secondGodot"
+            $resolved = Resolve-AndroidBuildCommand -Plan $autoPlan -GradleTask 'unused'
+            Assert-True ($resolved.Executable -eq $v4 -and $resolved.Arguments[4] -ceq 'Android Debug') 'Must skip wrong major and preserve argument vector/path.'
+            $autoPlan.Executable = $v3
+            Assert-Fails { Resolve-AndroidBuildCommand -Plan $autoPlan -GradleTask 'unused' } 'Configured Godot.*major version 3'
+            $malformed = Join-Path $firstGodot 'malformed.bat'
+            Set-Content -LiteralPath $malformed -Encoding ASCII -Value @('@echo off', 'echo nonsense')
+            Assert-Fails { Get-GodotVersion -Executable $malformed -Root $godot } 'unrecognized'
+            $slow = Join-Path $firstGodot 'slow.bat'
+            Set-Content -LiteralPath $slow -Encoding ASCII -Value @('@echo off', '%SystemRoot%\System32\ping.exe -n 20 127.0.0.1 >nul', 'echo 4.5.stable')
+            Assert-Fails { Get-GodotVersion -Executable $slow -Root $godot -TimeoutMilliseconds 100 } 'timed out'
+        } finally { $env:PATH = $originalPath }
+
         $fakeGodot = Join-Path $godot 'fake godot.bat'
-        Set-Content -LiteralPath $fakeGodot -Encoding ASCII -Value @('@echo off', 'if not "%~1"=="--headless" exit /b 8', 'if not "%~4"=="--export-debug" exit /b 8', 'if not "%~5"=="Android Debug" exit /b 8', 'echo godot apk>"%~6"', 'exit /b 0')
+        Set-Content -LiteralPath $fakeGodot -Encoding ASCII -Value @('@echo off', 'if "%~1"=="--version" (echo 4.7.2.stable.official.abc123& exit /b 0)', 'if not "%~1"=="--headless" exit /b 8', 'if not "%~4"=="--export-debug" exit /b 8', 'if not "%~5"=="Android Debug" exit /b 8', 'echo godot apk>"%~6"', 'exit /b 0')
         @{ version = 1; backend = 'godot'; preset = 'Android Debug'; executable = $fakeGodot } | ConvertTo-Json | Set-Content -LiteralPath $godotConfig
         & $invoke -Project $godot -SkipInstall -NoUi -SuppressSuccessDialog -NoProcessExit
         Assert-True (Test-Path -LiteralPath (Join-Path $godot 'build/android/app-debug.apk')) 'Godot export did not produce expected APK.'
@@ -150,7 +178,7 @@ platform="Android"
             Assert-True ((& $statusScript -Project $godot -SkipDevice).BuildStatus -eq 'Stale') "Changed $inputName must invalidate Godot export."
             $inputFile.LastWriteTimeUtc = $godotApk.LastWriteTimeUtc.AddSeconds(-1)
         }
-        Set-Content -LiteralPath $fakeGodot -Encoding ASCII -Value @('@echo off', 'exit /b 7')
+        Set-Content -LiteralPath $fakeGodot -Encoding ASCII -Value @('@echo off', 'if "%~1"=="--version" (echo 4.7.2.stable.official.abc123& exit /b 0)', 'exit /b 7')
         (Get-Item -LiteralPath $fakeGodot).LastWriteTimeUtc = $godotApk.LastWriteTimeUtc.AddSeconds(1)
         $godotMtime = $godotApk.LastWriteTimeUtc
         Assert-Fails { & $invoke -Project $godot -SkipInstall -NoUi -NoProcessExit } 'failed with exit code 7'
