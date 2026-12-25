@@ -190,6 +190,21 @@ Path(sys.argv[6]).write_bytes(b'godot apk')
         with mock.patch.dict(os.environ, PATH=os.pathsep.join([str(first), str(second)])):
             self.assertEqual(backends.command(plan, "ignored")[0], valid)
 
+    def test_symlink_launcher_preserves_invocation_name_for_probe_and_export(self):
+        self.godot()
+        dispatch = self.root / "dispatcher"
+        dispatch.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                            "assert Path(sys.argv[0]).name == 'godot4'\n"
+                            "assert sys.argv[1:] == ['--version']\nprint('4.7.2.stable')\n")
+        dispatch.chmod(0o755)
+        alias = self.root / "godot4"
+        alias.symlink_to(dispatch)
+        with mock.patch.dict(os.environ, PATH=str(self.root)):
+            plan = backends.select_plan(str(self.root))
+            self.assertEqual(backends.command(plan, "ignored")[0], str(alias))
+        self.config(backend="godot", executable=str(alias))
+        self.assertEqual(backends.command(backends.select_plan(str(self.root)), "ignored")[0], str(alias))
+
     def test_explicit_godot_invalid_version_never_falls_back(self):
         self.godot()
         exe = self.version_executable(self.root, "wrong explicit", "3.5.stable")

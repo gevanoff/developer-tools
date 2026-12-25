@@ -203,21 +203,23 @@ def _godot_version(executable: str, root: Path) -> str:
         return version
 
 
-def _resolve_executable(executable: str, root: Path) -> str:
+def _resolve_executable(executable: str, root: Path, *, preserve_alias: bool = False) -> str:
     if "/" in executable or (root / executable).is_file():
-        return str((root / executable).resolve())
-    return shutil.which(executable) or ""
+        return os.path.abspath(root / executable) if preserve_alias else str((root / executable).resolve())
+    found = shutil.which(executable) or ""
+    return os.path.abspath(found) if preserve_alias and found else found
 
 
 def _godot_candidates() -> list[str]:
     # Keep name precedence, but try later PATH entries if the first named
-    # executable is the wrong major. Deduplicate resolved executables.
+    # executable is the wrong major. Preserve launcher aliases: a symlinked
+    # dispatcher can use argv[0] to select the correct editor.
     candidates = []
     for name in ("godot4", "godot"):
         for directory in os.get_exec_path():
             executable = shutil.which(name, path=directory)
             if executable:
-                executable = str(Path(executable).resolve())
+                executable = os.path.abspath(executable)
                 if executable not in candidates:
                     candidates.append(executable)
     return candidates
@@ -233,7 +235,7 @@ def command(plan: BuildPlan, gradle_task: str) -> list[str]:
         return [str(wrapper), gradle_task, "--stacktrace"]
     if plan.backend == "godot":
         if plan.executable:
-            executable = _resolve_executable(plan.executable, plan.root)
+            executable = _resolve_executable(plan.executable, plan.root, preserve_alias=True)
             if not executable or not os.access(executable, os.X_OK):
                 raise BackendError("Configured Godot executable not found or not executable.")
             try:
