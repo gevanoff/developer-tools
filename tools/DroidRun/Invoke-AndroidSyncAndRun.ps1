@@ -6,6 +6,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'AndroidBuildBackends.ps1')
+. (Join-Path $PSScriptRoot 'AndroidSigningPreflight.ps1')
 Add-Type -AssemblyName System.Windows.Forms
 
 $statusHelper = Join-Path $PSScriptRoot 'Get-AndroidProjectStatus.ps1'
@@ -230,23 +232,28 @@ try {
     if ($deviceStatus -eq 'Same') {
         $actions.Add('Install: device already has the same APK; install skipped.')
 
-        if ($preference.autoLaunch) {
+        $signingRoots = @(Get-AndroidProjectRoots -Root $projectPath -MaxDepth 2)
+        $signingRoot = if ($signingRoots.Count -eq 1) { $signingRoots[0] } else { $projectPath }
+        $samePin = Get-AndroidSigningPin -ProjectRoot $projectPath -GradleRoot $signingRoot
+        if ($preference.autoLaunch -or $samePin) {
             $launchParameters = @{
                 Project = $projectPath
                 GradleTask = $preference.gradleTask
                 SkipBuild = $true
                 SkipInstall = $true
-                AutoLaunch = $true
                 SuppressSuccessDialog = $true
             }
+            if ($preference.autoLaunch) { $launchParameters.AutoLaunch = $true }
             if ($NoUi) { $launchParameters.NoUi = $true }
             if ($preference.preferredApk) { $launchParameters.PreferredApk = $preference.preferredApk }
             if ($preference.javaHome) { $launchParameters.JavaHome = $preference.javaHome }
             if ($preference.deviceSerial) { $launchParameters.DeviceSerial = $preference.deviceSerial }
 
             $launchExit = Invoke-Child -File $runner -Parameters $launchParameters -InProcess
-            if ($launchExit -ne 0) { throw "Launch stage failed with exit code $launchExit." }
-            $actions.Add('Launch: app launch requested.')
+            if ($launchExit -ne 0) { throw "APK validation/launch stage failed with exit code $launchExit." }
+            if ($samePin) { $actions.Add('Signing: candidate pin checked against the byte-identical installed APK.') }
+            if ($preference.autoLaunch) { $actions.Add('Launch: app launch requested.') }
+            else { $actions.Add('Launch: disabled in project settings.') }
         }
         else {
             $actions.Add('Launch: disabled in project settings.')

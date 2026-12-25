@@ -502,3 +502,13 @@ The Git column shows the checked-out branch before its status chip, for example
 `detached @ <short SHA>`. Hover over the row to read the full branch name
 and status details if the column is truncated. Branch identity is local and
 remains available when remote or build-configuration checks fail.
+
+## Optional signing continuity preflight
+
+For an app whose existing signer you have independently verified, create `android-signing-pin.json` in the selected project or its actual Android build root (only one file):
+
+```json
+{"package":"com.example.app","signerSha256":"REPLACE_WITH_THE_64_HEX_DIGIT_PUBLIC_CERTIFICATE_SHA256"}
+```
+
+The value is the **public signing certificate fingerprint**, not the APK file hash or a key/password. Confirm it against the intended installation before pinning; DroidRun never learns an expected signer from a random build. An unpinned project continues existing behavior and makes no signer continuity claim. Once opted in, a selected built/reused APK must pass SDK `aapt/aapt2 dump badging` and `apksigner verify --print-certs`; the package and single certificate must match the pin. If a selected device has this app installed, DroidRun reads only the installed base APK into its temporary directory, verifies its certificate/versionCode, and refuses an incompatible signer, downgrade or unknown identity before adb install. Same-code development builds are allowed; versioned release feeds should independently require increasing versionCode. A build-only stage reports no installed comparison. Missing tools, ambiguous signers, pin changes during a build and unavailable installed metadata fail closed when pinned. No key operation, uninstall, data reset, force downgrade or retry is performed. Intentional signing-lineage migration is outside this initial policy.
